@@ -1,0 +1,16 @@
+[package]
+name = "abyss_sim"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "abyss_sim"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+debug = false
+overflow-checks = true
