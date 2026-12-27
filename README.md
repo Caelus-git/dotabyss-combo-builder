@@ -59,7 +59,7 @@ Windows PC에서 무료로 쓸 수 있고, 화면은 한국어와 일본어 중�
 - 캐릭터는 12월 16일에 나온 카텔까지 93명이 반영되어 있어요.
 - 0.1.2나 0.2.0을 쓰고 있다면 프로그램 안에서 업데이트할 수 있고, 보유 목록은 그대로 유지돼요.
 
-프로그램의 소스 코드는 이 저장소에 있어요. 캐릭터 이미지 파일과 게임 데이터 파일은 저장소에 올리지 않고 배포용 zip에만 넣었어요.
+프로그램의 소스 코드는 이 저장소에 있어요. 캐릭터 이미지 등 데이터 파일은 저장소에 올리지 않고 배포용 zip에만 넣었어요.
 버전별 자세한 내용은 [Releases](https://github.com/Caelus-git/dotabyss-combo-builder/releases)에 있어요.
 문제가 있으면 [Issues](https://github.com/Caelus-git/dotabyss-combo-builder/issues)에 화면 캡처와 함께 알려 주세요.
 
