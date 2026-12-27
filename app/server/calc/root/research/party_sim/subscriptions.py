@@ -193,7 +193,7 @@ class Subscriptions:
             self.incoming(i,damage,event)
         if r.status and self.present(i):
             if i not in self.inbound:
-                self.inbound[i] = Landing(('player',i),(0,)*6,self.streams)
+                self.inbound[i] = Landing(('player',i),self.member_ep,self.streams)
             state = self.inbound[i]
             state.mods = self.channels.values[i]  # incoming can replace the entire channel
             result = state.status(r.status,r.chance,D(r.duration),self.now,{},r.source,'enemy',event)
@@ -231,6 +231,9 @@ class Subscriptions:
         self.used,self.progress = Counter(),Counter()
         self.active_links = set()
         self.servants,self.invincible = {},{}
+        self.planted = {}                    # summoner -> place of the servant, None when it is not known
+        self.sites = {}                      # flight: summoner -> place of its cannon
+        self.statues = {}                    # servants: 1300021 -> where the statue was put
         self.heal_waiters = set()
         self.ailments = defaultdict(set)
         for p in profiles:
@@ -476,7 +479,8 @@ class Subscriptions:
 
     def leave(self,i):
         self.latest_action.pop(i,None)
-        self.end_servant(i)
+        if not self.outlives(i):
+            self.end_servant(i)
         self.ailments.pop(i,None)
         if hasattr(self,'inbound'):
             self.inbound.pop(i,None)
@@ -485,6 +489,7 @@ class Subscriptions:
                 self.clear_clip(key,self.timed[key][1])
         self.busy[i] = self.now
         self.action_until[i] = self.tail[i] = self.now
+        self.immune.pop(i,None)
         self.m[i].held = 0
         for code in STACKS:
             self.channels.stacks.pop((i,code),None)

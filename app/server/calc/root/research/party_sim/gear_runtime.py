@@ -85,6 +85,22 @@ def compile_link(r):
                 kind,topic,(p,),freeze(g),dst,outputs,scale,conditions,issue)
 
 
+@lru_cache(None)
+def fixed_options():
+    """Scenario.gear2: weapon -> its options that are always on, at their mean. They count with the built-in abilities."""
+    out = defaultdict(list)
+    for r in rows('db_gear2'):
+        if r['name']:
+            out[r['name']].append(Link(('gear2',r['name'],int(r['slot']),int(r['group'])),(int(r['group']),0),0,False,
+                                       'ParameterBuff','BuiltIn',(1000,),None,('self',),((int(r['code']),int(r['value']),0,0),)))
+    return freeze(out)
+
+
+# Scenario.gear2, a member whose recommended weapons are all not owned: he carries an ordinary weapon of his type with this option (ATK +9.2 %,
+# every type has one with it). Its triggered option is left out.
+ORDINARY = Link(('gear2','ordinary',1,11101),(11101,0),0,False,'ParameterBuff','BuiltIn',(1000,),None,('self',),((10,92,0,0),))
+
+
 def canonical(name):
     return '漆黒のドレス' if name=='칠흑의 드레스' else name
 
@@ -193,6 +209,15 @@ def holder_options(p,s,profiles,pattern):
 
 
 def assign(p,s,profiles,pattern,placed=None):
+    """assign_weapons and, with Scenario.armour, the recommended armour (wear.py)."""
+    pairs = assign_weapons(p,s,profiles,pattern,placed)
+    if s.armour and s.equipment!='fixed':
+        from wear import dressed
+        pairs = dressed(p,profiles,pairs)
+    return pairs
+
+
+def assign_weapons(p,s,profiles,pattern,placed=None):
     """(item, member) pairs. Party.holders decides who wears an item, Scenario.equipment which weapon attack and crit the
     members have: 'fixed' (all 0) is a diagnostic. placed = ticked items already given out, the rest is recommended."""
     from skill_plan import spends
@@ -300,8 +325,9 @@ class Equipment:
         self.gear_start = []
         self.has_chase = False
         source = 'explicit' if self.p.holders is not None else 'assumption: OFF assignment / J-guide-first'
+        more = fixed_options() if self.s.gear2 else {}
         for name,i in pairs:
-            for n in items()[name][2]:
+            for n in (*items()[name][2],*more.get(name,())):
                 status,why = 'active',source
                 if n.kind=='AppendSkill' and not n.gate['_criticalOnly'] and not self.s.damage_weapons:
                     status,why = 'inactive','damage_weapons=False'
@@ -331,6 +357,11 @@ class Equipment:
                 if status=='미확인':
                     self.issues.append((i,n.key,status,why))
         self.out.gear_coverage = tuple(self.out.gear_coverage)
+        if self.s.gear2 and self.s.equipment=='auto':
+            armed = {i for name,i in pairs if items()[name][0]=='weapon'}
+            for i in self.p.ids:
+                if i not in armed:
+                    self.channels.fix((i,i,ORDINARY,10,92))
         armor = ((i,v) for row,v in zip((self.p.front,self.p.back,self.p.assist),self.s.db_armor) for i in row)
         self.channels.create_party(((i,g[0]) for i,g in self.gear.items()),self.p.assist,self.s.db_assist_bonus,
                                    armor,self.s.db_building)
@@ -354,7 +385,8 @@ class Equipment:
         if self.epochs[i]!=epoch or not self.present(i):
             return
         _,rate,order,count,width,depth = params
-        ids = self.candidates() if self.pattern else self.live
+        # An extra hit looks for its own target: a hit check, not a choice.
+        ids = self.struck_by(self.in_reach_of_hits(),i) if self.pattern else self.live
         if not ids:
             return
         if order==10004:
@@ -384,8 +416,9 @@ class Equipment:
                 bonus += b[3101]
             bucket = max(0,1+bonus/1000+float(st.void)-(0 if j else self.reduction))
             roll = .95+.1*self.streams.priority(i,key,event,e.key,'roll') if self.s.damage_roll else 1
+            weak,resist = self.matchup(i,j)
             value = combat.damage(self.attack_stat(i),st.raw_defense,rate,bucket=bucket,content=roll,
-                                  weak=bool(self.s.weak and self.s.weak[j]),weak_bonus=(b[202]-b[203])/1000)
+                                  weak=weak,weak_bonus=(b[202]-b[203])/1000,resist=resist)
             self.audit('hit',key,event,e.key,value)
             self.emit_db('gear_hit',i,source=key,target=e.key,value=value,rate=rate)
             self.credit_clip(j,value,i,(key,event,e.key))

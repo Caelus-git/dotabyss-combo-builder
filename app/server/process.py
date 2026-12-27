@@ -190,6 +190,11 @@ class Calculator:
             self.closed = True
             self._kill()
 
+    def rest(self):
+        """Ends the process until the next card: its memory is needed. Never while it calculates."""
+        with self.guard:
+            self._kill()
+
     def _write(self,row):
         self.proc.stdin.write(json.dumps(row,ensure_ascii=False).encode()+b"\n")
         self.proc.stdin.flush()
@@ -223,6 +228,7 @@ class Calculator:
                 if now-last>JUMP:
                     heard = min(now,heard+now-last)
                     asked = asked and min(now,asked+now-last)
+                    on_update(None)       # time estimates from before sleep are stale
                 last = now
                 if cancel.is_set() and asked is None:
                     asked = now

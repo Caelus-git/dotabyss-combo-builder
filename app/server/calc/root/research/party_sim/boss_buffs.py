@@ -40,6 +40,9 @@ class BossScript:
 
     def resume_boss(self):
         super().resume_boss()
+        self.after_hide()
+
+    def after_hide(self):
         first = table()['scripts'][f'{self.pattern}/{self.phase}']['first']
         self.run_script(self.phase,'first',first.index(['hide'])+1)
 
@@ -108,9 +111,12 @@ class BossScript:
             self.ice = max(0,self.ice-int(value//500))
         super().credit_clip(n,value,actor,event)
 
+    def united(self,key):
+        return sum(self.now<end for end in self.layers)
+
     def own_buffs(self,key):
         """Per mille on ATK and DEF of the enemy with this key."""
-        up = 300*sum(self.now<end for end in self.layers)
+        up = 300*self.united(key)
         end,v = self.blessed.get(key,(0,0))
         up += v if self.now<end else 0
         if key==(self.pattern,'body'):

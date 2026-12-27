@@ -140,7 +140,8 @@ def decode(p,r,t):
     if c==202:
         require(d['valueType']==0 and d['limit']==0,'weakness rate')
     if c==602:
-        raise Unsupported('provocation / enemy AI')
+        d = {'value':d['provocation']['hate']}
+        require(d['value']==1000 and json.loads(ref['ref_data'])['provocation']['distance']==10,'provocation')
     if c==1:
         return k,(c,d['rate'],duration,d['statusSourceType'])
     if c==170:
@@ -221,8 +222,10 @@ def skill_plan(p,kind,diagnostic=None):
                 if not v.hits:
                     if v.projectile:
                         issues.append((o,'미확인','포탄 60 Hz, 몸체별 첫 접촉 1회 가정'))
+                    elif r['clip_class']=='SummonMirrorSkillClip':
+                        issues.append((o,'미확인','석상: 맞거나 쓰러지지 않음, 연격 없음 가정'))
                     else:
-                        issues.append((o,'unsupported','mirror attack scheduler unresolved'))
+                        issues.append((o,'unsupported','servant attack unresolved'))
             else:
                 k,v = decode(p,r,t)
             if k=='부활':
@@ -264,6 +267,11 @@ def skill_plan(p,kind,diagnostic=None):
         prep = D(0)
     return SkillPlan(ctx,prep,motion[i,kind],search,
                      ops,tuple(sorted(costs)),tuple(issues),tuple(cases),a['execute_conditions'] not in ('','[]'))
+
+
+def late_costs(op):
+    """The costs that are paid when this projectile is made: BuffSpend conditions of the clips inside it."""
+    return tuple(sorted({c[1:3] for o in op.children for c in o.condition if c[0]=='BuffSpend'}))
 
 
 def spends(p):

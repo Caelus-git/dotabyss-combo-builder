@@ -19,17 +19,20 @@ PARTS = ("--check","--worker","--scan","--multiprocessing-fork")        # starte
 def broken():
     """The language as in server/main.py, which may be the damaged part: chosen, or Korean for an older roster, or as Windows itself."""
     import ctypes
-    root,saved = Path(sys.executable).resolve().parents[2],None
-    try:
-        saved = json.loads((root/"settings.json").read_text(encoding="utf-8"))
-    except (OSError,ValueError):
-        pass
-    saved = saved if isinstance(saved,dict) else {}
-    if saved.get("lang") in ("ko","ja"):
-        return BROKEN if saved["lang"]=="ko" else BROKEN_JA
-    if "port" in saved and "lang" not in saved or any((root/n).exists() for n in ("profile.json","profile.bak.json")):
-        return BROKEN
+    for root in (Path(sys.executable).resolve().parents[2],local_data()):
+        saved = None
+        with suppress(OSError,ValueError):
+            saved = json.loads((root/"settings.json").read_text(encoding="utf-8-sig"))
+        saved = saved if isinstance(saved,dict) else {}
+        if saved.get("lang") in ("ko","ja"):
+            return BROKEN if saved["lang"]=="ko" else BROKEN_JA
+        if "port" in saved and "lang" not in saved or any((root/n).exists() for n in ("profile.json","profile.bak.json")):
+            return BROKEN
     return BROKEN if ctypes.windll.kernel32.GetUserDefaultUILanguage()&0x3ff==0x12 else BROKEN_JA
+
+
+def local_data():
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home())/"dotabyss-party-note"
 
 
 def box(text):
@@ -46,8 +49,14 @@ def failed(exc):
         with suppress(OSError):
             os.write(2,line.encode("utf-8"))
         return
-    with suppress(OSError),(Path(sys.executable).resolve().parents[2]/"program.log").open("a",encoding="utf-8") as log:
-        log.write(time.strftime("%Y-%m-%d %H:%M:%S ERROR start\n")+"".join(traceback.format_exception(exc)))
+    for root in (Path(sys.executable).resolve().parents[2],local_data()):
+        try:
+            root.mkdir(parents=True,exist_ok=True)
+            with (root/"program.log").open("a",encoding="utf-8") as log:
+                log.write(time.strftime("%Y-%m-%d %H:%M:%S ERROR start\n")+"".join(traceback.format_exception(exc)))
+            break
+        except OSError:
+            pass
     if "--no-browser" not in sys.argv and "NOTE_NO_BROWSER" not in os.environ:      # for tests: nobody looks at the screen
         box(str(exc) if type(exc).__name__=="Told" else broken())
 

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from functools import lru_cache
 import json
+from math import floor
 from profiles import rows, require, Unsupported, freeze, LANES
 from buff_policy import HIGHER
 from party_stats import UP,parameters
@@ -159,7 +160,14 @@ def compile_link(key,group):
             outputs.append((kind,tuple(sorted(p.items()))))
         else:
             if kind=='HpLinkedBuff':
-                raise Unsupported('20170 HP 보간 미확인')
+                ends = []
+                for side in (p['_min'],p['_max']):
+                    b = side['_effect']
+                    require(not int(b['BuffTargetFilter']['m_PathID']),'target filter')
+                    ends.append((side['_perMille'],scalar(refs[b['parameterReference']['rid']],b['buffType']),b['buffType']))
+                require(ends[0][0]<ends[1][0] and ends[0][1]<=ends[1][1] and ends[0][2]==ends[1][2],'HP link')
+                scale = ('hp',ends[0][0],ends[1][0],ends[0][1],ends[1][1])
+                outputs.append((ends[0][2],1))
             if kind=='StackLinkedPassiveBuff':
                 scale = ('stack',p['_linkedBuffType'])
             if kind=='PartyMemberCountLinkedBuff':
@@ -190,6 +198,12 @@ def compile_link(key,group):
         return Node(*args,'supported','battle payload',dst,tuple(conditions),tuple(outputs),scale,period,ps,duration)
     except (KeyError,ValueError,TypeError,StopIteration) as error:
         return Node(*args,'unsupported',str(error) or 'missing link')
+
+
+def linked(scale,hp):
+    """Value of an HP-linked buff at hp (0..1000 per mille)."""
+    _,lo,hi,a,b = scale
+    return floor(a+(min(max(float(hp),lo),hi)-lo)/(hi-lo)*(b-a)+1e-6)
 
 
 @lru_cache(None)
@@ -229,6 +243,9 @@ class Channels:
         self.start = []
         self.rules = defaultdict(list)
         self._base = defaultdict(dict)
+        self.bond = {}                                # Scenario.bond: member -> (crit, HP, charge), bond.py
+        self.hp_link = False                          # part of Scenario.foe_rules
+        self.crest_stats = False                      # Scenario.crest_stats
         self.values = defaultdict(lambda: defaultdict(int))
         self._stats_cache = {}
         for a in profiles:
@@ -266,7 +283,7 @@ class Channels:
         self.fixed.append((a,i,stat,sign*v*(self.factor(a,i,n) if n.scale else 1),bool(n.scale)))
 
     def create_party(self,weapons=(),assists=(),assist_bonus=True,armor=(),building=0):
-        self.party = parameters({i:dict(atk=p.atk,defence=p.defence,hp=p.hp) for i,p in self.profiles.items()},
+        self.party = parameters({i:dict(atk=p.atk,defence=p.defence,hp=p.hp+self.bond.get(i,(0,0,0))[1]) for i,p in self.profiles.items()},
                                 self.fixed,dict(atk=dict(weapons),defence=dict(armor)),assists,assist_bonus,building)
         self._stats_cache.clear()
 
@@ -304,6 +321,8 @@ class Channels:
             return min(count,cap) if limited else count
         if n.conditions and not all(self.test(a,i,c) for c in n.conditions):
             return 0
+        if n.scale and n.scale[0]=='hp':
+            return linked(n.scale,self.hp[a]) if self.hp_link else 0
         return self.stacks[a,n.scale[1]] if n.scale else 1
 
     def refresh(self):
@@ -317,6 +336,8 @@ class Channels:
         self._stats_cache.clear()
         for a,i,n,k,v in self.effects:
             self._sources[i,k].append((a,n,v))
+            if n.scale and n.scale[0]=='hp':
+                self._depends[a,'hp'].add((i,k))
             if n.scale and n.scale[0]=='stack':
                 self._depends[a,n.scale[1]].add((i,k))
             for cond in n.conditions:
@@ -377,9 +398,14 @@ class Channels:
         require(count>=0,'negative stack')
         self.stacks[i,k] = min(count,20) if k in (PASSION,IMPACT) else count
         if k in (PASSION,IMPACT):
-            self._stats_cache.pop(i,None)  # direct charge-efficiency term
+            self._stats_cache.pop(i,None)  # direct terms: charge efficiency, ATK, crit
         self._invalidate(i,k)
         return True
+
+    def crest(self,i,k):
+        """crest_stats: what the held crests add to buff 10 (IMPACT) or 30 (PASSION), 10 per stack. BuffCrestImpactStrategy /
+        BuffCrestPassionStrategy.RegisterParams and GetBuffValue: value of the type times the stacks of this moment."""
+        return 10*self.stacks[i,k] if self.crest_stats else 0
 
     def stats(self,i):
         cached = self._stats_cache.get(i)
@@ -387,8 +413,8 @@ class Channels:
             return cached
         p,b,own = self.profiles[i],self.values[i],self.party[i]
         d = own['defence']*(1000+b[20]-b[21])//1000
-        result = dict(atk=own['atk']*(1000+b[10]-b[11]+b[14])//1000+d*b[160]//1000,defence=d,
-                    hp=max(1,own['hp']*(1000+b[80]-b[81])//1000),crit=p.crit+b[30]-b[31],
+        result = dict(atk=own['atk']*(1000+b[10]-b[11]+b[14]+self.crest(i,IMPACT))//1000+d*b[160]//1000,defence=d,
+                    hp=max(1,own['hp']*(1000+b[80]-b[81])//1000),crit=p.crit+b[30]-b[31]+self.crest(i,PASSION)+self.bond.get(i,(0,0,0))[0],
                     crit_damage=p.crit_damage+b[32]-b[33],dodge=p.dodge+b[70],
                     combo=b[90]-b[91],efficiency=b[120]-b[121]+10*min(20,self.stacks[i,PASSION]+self.stacks[i,IMPACT]))
         self._stats_cache[i] = result

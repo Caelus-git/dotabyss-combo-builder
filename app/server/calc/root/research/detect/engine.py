@@ -38,6 +38,7 @@ import combat
 import boss_scenario as bsc
 import spatial
 import db_contract
+import main_rules
 import profiles
 from db_adapter import EngineAdapter
 from review_matrix import equal_pool
@@ -95,6 +96,25 @@ def check_duty(n):
 
 
 CHARGER_SETS = 'few', 'all'     # which charger combinations get a start of their own, see charger_sets
+# ON cards: 'main' = main_rules.main_card, the only place where the rules after s6d4 are written.
+# 's6d4' = without any of them, for the comparison with the engine before.
+RULES = 'main', 's6d4'
+# Every Scenario field in which main_card differs from boss_scenario.card. A field missing here stops the run: ruled_fields.
+# The generic stage has no boss pattern and its enemies never attack: it takes the rules that belong to a member. The
+# simulator reads the others in pattern fights only (db_engine.construct, incoming.py), there they would change nothing.
+# Miasma level of every main card, the generic stage and OFF included, and the only place that says so: 0 = none,
+# 1 = mana of kills and assault breaks halved, 2 = natural mana too (skill_runtime.MIASMA_LEVEL).
+# main_card's own value is 2. It is part of every key: run_key, fingerprint, and the context of a ledger.
+MIASMA = 0
+SET_BY_ADAPTER = ('db_effects','equipment_crit','profile_ref')
+MEMBER_RULES = ('gear2','bond','heal_atk','crest_stats')
+PATTERN_RULES = ('main_group','late_death','kill_mana','main_heart','add_seat','cast_safe','hit_rules','burn_hurt')
+# Two rules are lists of parts, inputs.FOE_RULES and inputs.AIMS: the generic stage takes the parts of a member and of what he does to
+# an enemy that stands there. Checked with b8/ and b10/generic_parts.py: each of these changes such fights, none of the others does.
+MEMBER_PARTS = dict(foe_rules=('stone','loss','hp_link','statue'),aim_rules=('late_branch','flight','servants'))
+PATTERN_PARTS = dict(foe_rules=('weaken','frozen','star','taunt'),
+                     aim_rules=('clip_box','ally_box','far_adds','near_once','member_hate','newborn','last_two','add_heal','sniper',
+                                'flyer','plant_box','aerial','cut_first','search_all','fly_hate'))
 
 
 @dataclass(frozen=True)
@@ -110,6 +130,7 @@ class Run:
     charger_duty: int = 2
     charger_sets: str = 'few'
     gear: tuple | None = None       # owned ones of TICKED, see owned_gear
+    rules: str = 'main'             # one of RULES, ON only
 
     def __post_init__(self):
         if self.gear is not None and (not self.on or self.gear!=owned_gear(self.gear)):
@@ -125,6 +146,8 @@ class Run:
         check_duty(self.charger_duty)
         if self.charger_sets not in CHARGER_SETS:
             raise ValueError("charger_sets는 'few' 또는 'all'")
+        if self.rules not in RULES:
+            raise ValueError("rules는 'main' 또는 's6d4'")
 
     @property
     def on(self):
@@ -325,7 +348,7 @@ def make_adapter(run):
         if not {f.name for f in fields(EngineAdapter)}>={'tracked_gear'} or not hasattr(EngineAdapter,'holder_options'):
             raise ValueError('이 시뮬레이터는 보유 유니크 장비 입력(tracked_gear)을 받지 않아요.')
         kw['tracked_gear'] = run.gear
-    return EngineAdapter(sys.modules[__name__],run.account,**kw)
+    return EngineAdapter(OnCards(run.rules),run.account,**kw)
 
 
 def worker_args(run, equipment=None):
@@ -478,7 +501,7 @@ def fight_settings(run):
 
 def run_key(run):
     """Part of every fingerprint: what decides a fight or a verdict besides files, owned set and budgets."""
-    out = dict(effects=run.effects,seed_rule=SEED_RULES[run.effects],line_scale=float(run.line_scale),
+    out = dict(effects=run.effects,miasma=MIASMA,seed_rule=SEED_RULES[run.effects],line_scale=float(run.line_scale),
                assumptions={k:repr(v) for k,v in asdict(run.cfg).items()},
                backend=backend_name(run),
                policy=dict(tie_percent=TIE_PERCENT,z_drop=Z_DROP,rung_ladder=RUNG_LADDER,bounds=BOUNDS,probes=PROBES,
@@ -486,7 +509,7 @@ def run_key(run):
                            charger_duty=run.charger_duty,charger_sets=run.charger_sets,charger_rule=(MANA_SECONDS,MANA_LEAST)))
     if run.on:
         out.update(account=account_digest(run.account),equipment='default',gear=run.gear,
-                   switches={k:repr(v) for k,v in run.switches})
+                   switches={k:repr(v) for k,v in run.switches},rules=run.rules)
     out['fights'] = fight_settings(run)
     return json.loads(json.dumps(out))
 
@@ -554,9 +577,57 @@ class Basis:
 @lru_cache(None)
 def scenario(basis):
     # Use the shared synthetic boss+adds schedule, independent of the video clocks.
-    s = Scenario(seconds=basis.length, mode=basis.operation, speed=2, miasma=2,
+    s = Scenario(seconds=basis.length, mode=basis.operation, speed=2, miasma=MIASMA,
                  defense=basis.defense, auto_period=1, assault_start=None, timing='asset', **features())
     return s, combat.Options(area_count=basis.area)
+
+
+def ruled_fields(card, plain):
+    """{field: value} that main_card adds to the plain card. A rule that this engine does not place yet is an error, or the
+    generic stage would go without it and nobody would know. A rule that the engine names and main_card no longer sets is one too."""
+    new = {f.name:getattr(card,f.name) for f in fields(card) if getattr(card,f.name)!=getattr(plain,f.name)}
+    unknown = set(new)-{*SET_BY_ADAPTER,*MEMBER_RULES,*PATTERN_RULES,*MEMBER_PARTS}
+    for k in MEMBER_PARTS.keys()&new.keys():
+        unknown |= {k+'.'+x for x in set(new[k])-{*MEMBER_PARTS[k],*PATTERN_PARTS[k]}}
+    lost = {*MEMBER_RULES,*PATTERN_RULES,*MEMBER_PARTS}-set(new)
+    for k in MEMBER_PARTS.keys()&new.keys():
+        lost |= {k+'.'+x for x in {*MEMBER_PARTS[k],*PATTERN_PARTS[k]}-set(new[k])}
+    if lost:
+        raise ValueError('엔진이 아는 규칙이 main_card에 없어요: '+', '.join(sorted(lost|unknown)))
+    if unknown:
+        raise ValueError('main_card에 엔진이 모르는 규칙이 있어요: '+', '.join(sorted(unknown)))
+    return new
+
+
+def member_rules(new):
+    """What the generic stage takes of ruled_fields."""
+    return ({k:v for k,v in new.items() if k in MEMBER_RULES} |
+            {k:tuple(x for x in new[k] if x in part) for k,part in MEMBER_PARTS.items() if k in new})
+
+
+@dataclass(frozen=True)
+class OnCards:
+    """The cards of an ON run, asked by EngineAdapter, which adds account, switches and DEF. OFF never comes here."""
+    rules: str = 'main'
+
+    @property
+    def VERSION(self):
+        return VERSION
+
+    def boss_card(self, basis, end):
+        plain = boss_card(basis,end)
+        if self.rules=='s6d4':
+            return plain
+        card = main_rules.main_card(basis.crystal,basis.mode,basis.length,BOUNDS[end],miasma=MIASMA)
+        ruled_fields(card,plain)
+        return card
+
+    def scenario(self, basis):
+        s, o = scenario(basis)
+        if self.rules=='s6d4':
+            return s, o
+        new = ruled_fields(main_rules.main_card(basis.crystal,basis.mode,basis.length,BOUNDS[0],miasma=MIASMA),boss_card(basis,0))
+        return replace(s,**member_rules(new)), o
 
 
 def adapter():
@@ -1597,7 +1668,10 @@ def boss_fight(t, basis, k, end, seed):
     opt = combat.Options() if basis.area == 3 else combat.Options(area_count=basis.area)
     # ON takes the DEF probe from the Scenario.
     make = bsc.BossFight if _run.on else fight_class(basis.defense)
-    return make(party(t), fight_scenario(basis, end), seed, bsc.PATTERNS[k], _run.cfg, opt).finish()
+    fight = make(party(t), fight_scenario(basis, end), seed, bsc.PATTERNS[k], _run.cfg, opt)
+    if not _run.on:             # boss_scenario.main_inputs writes 2 into every OFF fight
+        fight.s = replace(fight.s, miasma=MIASMA)
+    return fight.finish()
 
 
 def boss_rows(job):
@@ -1636,8 +1710,8 @@ def final_draws(n):
 
 @lru_cache(None)
 def boss_card(basis, end):
-    # Neutral elements and DEF 27 come from boss_scenario.main_inputs.
-    return bsc.card(basis.crystal, basis.mode, basis.length, BOUNDS[end])
+    # Neutral elements and DEF 27 come from boss_scenario.main_inputs. An ON run gets OnCards.boss_card instead.
+    return replace(bsc.card(basis.crystal, basis.mode, basis.length, BOUNDS[end]), miasma=MIASMA)
 
 
 RIFLE, RIFLE_EFFECT = '深蝕のライフル', 11014     # its party effect needs impact spent in the force chain. One counts per party
@@ -2903,7 +2977,7 @@ def validate_output(report,forms):
 def detect(owned=None, *, breakthroughs=None, locks=(), mode='idle', lengths=LENGTHS, void_unlocked=True,
            seeds=None, passes=3, workers=MAX_WORKERS, equipment=None, sensitivity=True, progress=None,
            boss=True, boss_seeds=None, rungs=None, checkpoint=None, resume=None, policy_compare=False,
-           effects='off', line_scale=1, switches=None, charger_duty=2, charger_sets='few', gear=None):
+           effects='off', line_scale=1, switches=None, charger_duty=2, charger_sets='few', gear=None, rules='main'):
     """owned=None = whole DB. breakthroughs=None = simulator defaults, {} = request all zero.
     effects: 'on' = data-driven effects of the account's own profiles with one seed per pattern and end.
     'off' = the old rules, which know default breakthroughs only.
@@ -2912,6 +2986,7 @@ def detect(owned=None, *, breakthroughs=None, locks=(), mode='idle', lengths=LEN
     gear: ON, the unique items of TICKED that the user owns (codes or names). None = the simulator's default.
     charger_duty: how many chargers must stand in the assist row (0, 1, 2), as far as the account has them.
     charger_sets: 'few' or 'all' charger combinations as starts. Differs from four chargers on.
+    rules: ON, one of RULES. 's6d4' only for comparisons.
     boss_seeds=None: boss_budget() with the default generic seeds, else the generic seeds (smoke).
     policy_compare: optionally run and account for a second unrestricted search.
     locks: unavailable member IDs. Only the void crystal can be locked.
@@ -2958,7 +3033,7 @@ def detect(owned=None, *, breakthroughs=None, locks=(), mode='idle', lengths=LEN
         growth.update(requested='custom',levels={i:breakthroughs.get(i,0) for i in sorted(owned)})
         # OFF has one fixed template per member, so there the values really are not used.
         growth.update(dict(applied='custom') if on else dict(notice='개별 돌파 미반영 · 기본 돌파로 계산'))
-    run = Run(effects,on_account(owned,breakthroughs) if on else None,line_scale,tuple(sorted((switches or {}).items())),charger_duty,charger_sets,owned_gear(gear))
+    run = Run(effects,on_account(owned,breakthroughs) if on else None,line_scale,tuple(sorted((switches or {}).items())),charger_duty,charger_sets,owned_gear(gear),rules)
     key_of_run = run_key(run)
     usable = {row[0]:row[1] for row in run.account.entries} if run.account else {}
     if on and breakthroughs is None:

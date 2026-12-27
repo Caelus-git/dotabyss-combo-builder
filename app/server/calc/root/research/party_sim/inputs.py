@@ -47,6 +47,34 @@ def ordered(seq):
     return tuple(seq)
 
 
+# REVIEW_HITTABLE_KO.md. skill: hits do nothing from the preparation to the end of the own skill or chain motion (decided: skill, dot, state).
+# special, normal: also during the enhanced and the normal attack.
+# dot: running damage does nothing either. state: neither do ailments and debuffs.
+# REVIEW_RAID_KO.md 2 and 7. crit: one roll per attack for everybody it hits. order: members of equal HP ratio in the order of the
+# formation. lane: 0.5 m sideways instead of 1 m in the splash of a hit.
+HIT_RULES = ('crit','order','lane')
+# clip_box: every hit check on enemies has the box and centre of its own clip (db_boxes.csv), not the first one of the action.
+# ally_box: a hit check on allies reaches only those inside its box.
+# far_adds: all minions first walk to 5 m behind the pivot of the boss and do nothing before; those that shoot stand and hit at
+# twice their range. late_branch: a branch inside a projectile is decided when the projectile is made. plant_box: the servant of
+# 1300019 hits only inside its own box, 1.5 m before the place where its target stood. near_once: a minion that came within 10 m of the boss once stays a target, and hit checks have no such limit.
+# member_hate: a member that looks for the highest threat counts the threat of the enemies that struck it, not the distance alone.
+# newborn: until a minion begins its own first attack or heal nobody can choose it and the AUTO count leaves it out. It can be hit.
+# last_two: every hit check leaves out the two newest of the newborn minions. sniper: buff 603 looks for the enemy far away.
+# add_heal: mages and monks among the minions heal their own side. aerial: a harpy in the air is chosen and hit only by actions with _isAerialHit, it rests every 20 s, and minions without that flag cannot strike our flying members. The boss of 연옥 cannot either. Actions of our own side without the flag pass our flying members by, and a search of a skill's own looks with its own flag. cut_first: a hit check orders and cuts what it searches for before it asks its box. search_all: a skill or chain with a search of its own looks through all living enemies, and does not start while who it finds is new or out of reach.
+# flight: a projectile without a throw state starts at its target, and the ball of the cannon of 1300014 (from the muzzle, at the nearest one on the ground) strikes once, everybody whom its box touches first.
+# fly_hate, boss tab: a minion that flies goes for the member with the highest threat that is farthest away, a flying one even more.
+# servants: cannon and plant stay for their time when their caster falls, the plant has no critical hits, the statue has the crit of the affection points and strikes from where it was put.
+# flyer: so does a member that flies. hate_first: a normal, enhanced or skill action takes the enemy with the highest threat of all;
+# out of range, a flyer or sniper does not attack. hate_walk, only with hate_first: all members walk to it instead.
+AIM_RULES = ('clip_box','ally_box','far_adds','late_branch','near_once','member_hate','newborn','last_two','add_heal','sniper','flyer','plant_box','aerial','cut_first','search_all','flight','fly_hate','servants','hate_first','hate_walk')
+FOE_RULES = ('stone','weaken','frozen','loss','star','hp_link','statue','taunt')       # foes.py, all on in both cards
+AIMS = AIM_RULES[:18]         # on in both cards
+CAST_SAFE = ('skill','special','normal','dot','state')
+TAB_PARTS = {'group','growth','element','facilities','statue','tune','trap','satiety','stars','barrier','mana','dread','sinner','fanatic',
+             'grace','appeal','stardust','shower','cure','diagnosis'}
+
+
 @dataclass(frozen=True)
 class Scenario:
     seconds: float = 90
@@ -267,6 +295,52 @@ class Scenario:
     # starts, by the rule of the game (fc_place.py). None = always just before the nearest enemy.
     db_fc_place: str | None = field(default='both',repr=False)
 
+    # The whole fight of the boss tab (boss_tab.py): real HP lines, assault, line 3. None = the main cards.
+    # A tuple switches parts off, see TAB_PARTS. 'diagnosis' switches nothing off: it lets a boss be fought without
+    # its melody, for comparisons only, since the ailments that the melody stops are not modelled.
+    boss_tab: bool | tuple | None = field(default=None,repr=False)
+    # Per mille on ATK, DEF and HP of every member of the party, the ladder of boss_score.py. Boss tab only.
+    tab_strength: int = field(default=1000,repr=False)
+    # boss tab, manual play (BossTab.poll_chain): '' = press as in the main cards, 'save' = the hand saves mana,
+    # 'auto' = AUTO is on (mode 'idle') and the hand takes over at the barrier and from the assault on
+    tab_hand: str = field(default='',repr=False)
+    # boss tab, on in boss_card (tab_walk.py): minions walk up to the member they aim at, members that run during a skill stand
+    # there, normal attacks are measured from the own place
+    tab_walk: bool = field(default=False,repr=False)
+    # late_death.py: nobody dies and no HP line changes while a force chain runs: '', 'minions', 'carry', 'full'
+    late_death: str = field(default='',repr=False)
+    # boss tab, on in boss_card: a minion that is killed gives drop_energy / 1000 mana (REVIEW_MANA_KILL_KO.md)
+    kill_mana: bool = field(default=False,repr=False)
+    # boss tab: what charm, loss, petrification and paralysis do to bosses and minions (jam.py)
+    jam: bool = field(default=False,repr=False)
+    # options of a weapon that are always on and have no random type, at their mean, and the mean of its main stat (db_gear2.csv)
+    gear2: bool = field(default=False,repr=False)
+    # Members are invincible while their own skill or chain motion runs (ActionSkillSequence.CheckInvincible):
+    # the parts of CAST_SAFE that hold. () = never.
+    cast_safe: tuple = field(default=(),repr=False)
+    # How attacks of the enemy choose and hit members, parts of HIT_RULES.
+    hit_rules: tuple = field(default=(),repr=False)
+    # Which boxes, places and moments the hits of the members and the shots of the minions use, parts of AIM_RULES.
+    aim_rules: tuple = field(default=(),repr=False)
+    # Attack-up buffs of the healer raise the heal as well, attack-down lowers it (REVIEW_HEAL_KO.md).
+    heal_atk: bool = field(default=False,repr=False)
+    # Every held crest gives +1 % ATK (impact, in the sum of buff 10) or +1 % crit (passion), besides the charge efficiency.
+    crest_stats: bool = field(default=False,repr=False)
+    # Burning enemies lose HP every second, one of burn.MODES.
+    burn_hurt: str = field(default='',repr=False)
+    # Effects on enemies and of two abilities that were missing, parts of FOE_RULES (foes.py).
+    foe_rules: tuple = field(default=(),repr=False)
+    # Affection points of every member, all in the parameter of db_bond.csv (bond.py). 0 = none.
+    bond: int = field(default=0,repr=False)
+    # The armour that the card recommends has its effect (wear.py). It counts as owned, no tick.
+    armour: bool = field(default=False,repr=False)
+    # main patterns (main_rules.py). tab_walk, late_death and kill_mana work there too
+    main_group: bool = field(default=False,repr=False)
+    main_heart: bool = field(default=False,repr=False)
+    add_seat: bool = field(default=False,repr=False)
+    # Level of the boss, a key of boss_levels.json. None = the level of boss_tab.json.
+    boss_level: int | None = field(default=None,repr=False)
+
     @property
     def dodge_rules(self):
         return (self.db_nina_dodge,self.db_vespera_shock,self.db_vespera_crit,self.db_vespera_staff)
@@ -308,6 +382,28 @@ class Scenario:
             check(0<=number(self.db_end_window)<1,'db_end_window')
             check(self.db_standing in ('expected','far'),'db_standing')
             check(self.db_fc_place in (None,'fc','skill','both'),'db_fc_place')
+            check(self.boss_tab in (None,True) or type(self.boss_tab) is tuple and self.boss_tab and
+                  set(self.boss_tab)<=TAB_PARTS,'boss_tab')
+            check(type(self.tab_strength) is int and self.tab_strength>0 and (self.boss_tab or self.tab_strength==1000),'tab_strength')
+            check(self.tab_hand=='' or self.tab_hand in ('save','auto') and self.boss_tab and
+                  (self.tab_hand=='auto')==(self.mode=='idle'),'tab_hand')
+            check(type(self.tab_walk) is bool and (self.boss_tab or self.adds_move=='advance' or not self.tab_walk),'tab_walk')
+            check(self.late_death in ('','minions','carry','full'),'late_death')
+            check(type(self.kill_mana) is bool,'kill_mana')
+            for k in ('main_group','main_heart','add_seat'):
+                check(type(getattr(self,k)) is bool and not (self.boss_tab and getattr(self,k)),k)
+            check(type(self.jam) is bool and (self.boss_tab or not self.jam),'jam')
+            check(self.boss_level is None or type(self.boss_level) is int and self.boss_tab,'boss_level')
+            check(type(self.gear2) is bool,'gear2')
+            check(type(self.cast_safe) is tuple and set(self.cast_safe)<=set(CAST_SAFE) and (not self.cast_safe or 'skill' in self.cast_safe),'cast_safe')
+            check(type(self.armour) is bool,'armour')
+            check(type(self.heal_atk) is bool,'heal_atk')
+            check(type(self.crest_stats) is bool,'crest_stats')
+            check(type(self.foe_rules) is tuple and set(self.foe_rules)<=set(FOE_RULES),'foe_rules')
+            check(self.burn_hurt in ('','data','low'),'burn_hurt')
+            check(type(self.bond) is int and 0<=self.bond<=10,'bond')
+            check(type(self.hit_rules) is tuple and set(self.hit_rules)<=set(HIT_RULES),'hit_rules')
+            check(type(self.aim_rules) is tuple and set(self.aim_rules)<=set(AIM_RULES),'aim_rules')
             if self.db_incoming is not None:
                 from incoming import valid
                 check(valid(self.db_incoming),'db_incoming')
@@ -401,7 +497,7 @@ class Scenario:
                 check(type(val) is bool, key)
             if f.type is tuple:
                 seq = ordered(val)
-                if key not in ('recorded_slots','heal_requests','highest','resist','debuff_resist','weak','auto_wait','gear_off','mil_diag'):
+                if key not in ('recorded_slots','heal_requests','highest','resist','debuff_resist','weak','auto_wait','gear_off','mil_diag','cast_safe','hit_rules','aim_rules','foe_rules'):
                     seq = tuple(ordered(row) for row in seq)
                 object.__setattr__(self,key,seq)
         object.__setattr__(self,'hit_offsets',tuple((i,k,ordered(v)) for i,k,v in self.hit_offsets))

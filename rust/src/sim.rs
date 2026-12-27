@@ -144,6 +144,8 @@ enum Ev<'a> {
 
 pub struct Sim<'c> {
     c: &'c Card,
+    /// Card.party at the strength of this fight, rounded down.
+    party: Vec<[i64; 3]>,
     pat: Option<&'c Pattern>,
     kind: u8,
     hold_adds: bool,
@@ -159,6 +161,8 @@ pub struct Sim<'c> {
     free: Vec<u32>,
     seq: u32,
     local: Option<BinaryHeap<It>>,
+    /// The next credit_clip is a burn or a tick of code 701: no barrier.
+    scorching: bool,
     anim: Dec,
     // channels
     nc: usize,
@@ -177,6 +181,8 @@ pub struct Sim<'c> {
     boss_in: bool,
     /// Battle time at which ability and equipment timers start, zero or negative.
     timer_origin: Dec,
+    /// far_adds: right edge of the battle area, None until it was looked at.
+    edge_x: Option<f64>,
     /// Assault entry: queued by the last hit of line two, then done.
     entry_queued: bool,
     entered: bool,
@@ -241,7 +247,89 @@ pub struct Sim<'c> {
     taken: Vec<(usize, String, Tally)>,
     /// (action, or -1 - uid of an add; serial) -> members rolled, members that dodged.
     rolled: HashMap<(i64, i64), (u16, u16)>,
+    /// incoming.member_hits: the attacks reach members. Without it the action list only drives the boss's own changes.
+    member_hits: bool,
+    /// Share that the absorbed adds take from the hits on the body.
+    reduction: f64,
+    /// Hardened shells: end and, in the boss tab, the enemies (slot, uid) that lived at the cast.
+    shells: Vec<(Dec, Option<Vec<(Id, u32)>>)>,
+    /// Satiety and when its count began.
+    sat: i64,
+    sat_since: Dec,
+    blizzard: bool,
+    /// Revelation of 복음: healing and the damage of its attacks change.
+    peace: bool,
+    /// Chains whose members lose a gospel level at the end.
+    chains: Vec<(Rc<str>, Vec<usize>)>,
+    foe_db: &'c HashMap<i64, crate::data::Foe>,
+    raiders: &'c HashMap<i64, Raider>,
+    soul: i64,
+    tab: Option<&'c Tab>,
+    t: Stage,
     pub trace: Option<Box<(Vec<String>, Vec<String>)>>,
+}
+
+/// boss_tab.BossTab: state of a whole boss fight. Untouched on the main cards.
+#[derive(Default)]
+struct Stage {
+    /// Battle-time spans at the slow rate of a frozen boss. Empty: boss time is battle time.
+    slow: Vec<(Dec, Dec)>,
+    /// The running step can be slowed, its end in boss time.
+    pace: (bool, Dec),
+    /// Walks of this stage: start in boss time, seconds, speed.
+    walks: Vec<(f64, f64, f64)>,
+    asleep: bool,
+    sleep_over: bool,
+    break_queued: bool,
+    dealt: i64,
+    /// Minions at 0 HP while a chain runs: slot, key, who emptied them, text of the death event.
+    dying: Vec<(Id, Rc<str>, Option<usize>, Rc<str>)>,
+    /// Damage of the chain beyond the end of line 1. None: the line stands.
+    over: Option<f64>,
+    absorbed: i64,
+    barrier: i64,
+    barrier_from: Dec,
+    barriers: Vec<(Dec, Option<Dec>)>,
+    star_up: (Dec, i64),
+    eaten: i64,
+    guards: Vec<(usize, i64, Dec)>,
+    clear_limit: i64,
+    /// List, loop, step that follows a pause of the list.
+    place: (usize, bool, usize),
+    picks: [i64; 2],
+    /// By action: how often charm or loss was asked, less one.
+    jams: Vec<(usize, i64)>,
+    drawn: [i64; 3],
+    entry: Option<Dec>,
+    broken: Option<Dec>,
+    failed: Option<Dec>,
+    won: Option<Dec>,
+    lost: Option<Dec>,
+    fallen: Vec<(usize, Dec, u8)>,
+}
+
+/// What the enemies left on one member (incoming.py, status_effects.Landing).
+#[derive(Default)]
+struct Hurt {
+    hunger: i64,
+    hunger_token: i64,
+    /// Hunger losses so far.
+    hungers: i64,
+    gospel: i64,
+    /// End of the halved DEF.
+    down: Dec,
+    burn_token: i64,
+    /// Actions since the blizzard.
+    acts: i64,
+    /// By ailment: 1 burn, 4 paralysis.
+    until: [Dec; 7],
+    acc: [i64; 7],
+    /// Bits of the ailments that hold now.
+    ail: u8,
+    /// End of 星憧.
+    starred: Dec,
+    /// End of the running stop by paralysis.
+    stopped: Dec,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -272,6 +360,24 @@ struct Mem<'c> {
     st: Option<Stats>,
     busy: Dec,
     action_until: Dec,
+    /// End of the own motion that no hit harms (Scenario.cast_safe).
+    immune: Dec,
+    /// By uid of an enemy that struck it: threat and when (member_hate).
+    grudge: Vec<(u32, f64, f64)>,
+    /// When its ready skill looks for an enemy again (newborn).
+    waiting: Dec,
+    /// Where it stands after a walk: metres from the face of the boss, z (hate_first).
+    spot: Option<(f64, f64)>,
+    /// hate_walk: on its way, no new walk before, on its way back to the line, walks so far.
+    walking: bool,
+    rest: f64,
+    going_back: bool,
+    walks: i64,
+    /// Where it stands during its running action skill, until when.
+    away: Option<((f64, f64), Dec)>,
+    /// The kind of the action it is in and its end, and the end of its chain motion on the clock of the chain.
+    doing: Option<(u8, Dec)>,
+    chain_until: Option<Dec>,
     tail: Dec,
     due: Option<Dec>,
     normal_due: Option<Dec>,
@@ -290,6 +396,7 @@ struct Mem<'c> {
     emit: [i64; 2],
     skill: Vec<((u8, u8), i64)>,
     cost: Vec<(usize, i64)>,
+    raid: Hurt,
 }
 
 /// db_engine.score: mean of the running total over the end window. Damage at t counts in every end at or after t.
@@ -325,6 +432,10 @@ struct Serial<'c> {
     text: Rc<str>,
     spec: &'c SummonSpec,
     end: Dec,
+    /// flight, servants: where the cannon or the statue stands, None = not known.
+    site: Option<(f64, f64)>,
+    /// Where the plant stands, None = not known.
+    place: Option<(f64, f64)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -372,19 +483,71 @@ struct Foe {
     until: [Dec; 7],
     any_until: bool,
     fire: i64,
+    /// DEF before every change.
+    base: i64,
+    /// Faith buff: end, per mille on ATK and DEF.
+    blessed: (Dec, i64),
+    /// Damage cuts of the boss itself, by code.
+    mods: Vec<(usize, i64)>,
     debs: Vec<Deb>,
     spans: Vec<Span>,
     hp: f64,
     hp_max: f64,
     body: Body,
     enemy: i64,
+    /// Row of AddRow::nums.
+    grade: usize,
+    /// One of the group of the start.
+    intro: bool,
+    /// Was within 10 m of the boss once (near_once).
+    entered: bool,
+    /// Has not begun an action of its own yet (newborn, last_two).
+    fresh: bool,
     loc: (f64, f64, f64),
+    /// Place and time of the last look for a member, and where it goes from there.
+    aim: Option<[f64; 6]>,
+    /// Way of a healer to its own side or of a harpy on the ground: from (x, z), since when, to which x, speed.
+    stroll: Option<[f64; 5]>,
+    /// Until when the move timer of a healer runs, and how often it was started.
+    rest: Dec,
+    rests: i64,
+    /// Start of the first attack of a harpy (aerial).
+    flight: Option<f64>,
+    /// Burns laid on it, draws for the end of a petrification, and what it wanted to do in the last one: number, end of its pause for a heal.
+    scorch: i64,
+    crumbles: i64,
+    holds: i64,
+    petrified: Option<(i64, Option<Dec>)>,
+    /// Threat of each front and back member and when it was counted. Empty = none.
+    heat: Vec<(f64, f64)>,
+    /// The member its running attack is for.
+    struck: Option<usize>,
     /// Attacks started, for the keys of an add's draws, and repeats in a row.
     acts: i64,
     repeats: i64,
+    /// Attacks it began while charmed.
+    jams: i64,
     pt: (u32, (f64, f64)),
 }
 
+/// burn.py: the next second of a burn on enemy n.
+struct Scorch {
+    n: Id,
+    uid: u32,
+    token: i64,
+    value: i64,
+    actor: usize,
+    event: String,
+    k: i64,
+}
+/// Place of an action in Air::reach by the mode of a skill cast.
+fn action_of(mode: u8) -> usize {
+    match mode {
+        20 => 2,
+        30 => 3,
+        _ => 0,
+    }
+}
 struct Done {
     pending: Cell<i64>,
     finished: Cell<bool>,
@@ -401,16 +564,34 @@ pub struct Cast {
     parent: Rc<str>,
     point: Option<(f64, f64)>,
     /// (x, z) of the caster (fc_place.py). None = estimated from the nearest enemy.
-    place: Option<(f64, f64)>,
+    place: Cell<Option<(f64, f64)>>,
     epoch: u32,
     mode: u8,
     lane: u8,
     /// STACKS, then code 170
     snapshot: [i64; NSTACK + 1],
     spent: Vec<(usize, i64, bool)>,
+    /// Members of the chain, for costs that are paid when the projectile is made.
+    roster: Rc<[usize]>,
+    /// cut_first: the enemies that the action could begin on (fc_place.startable). None = not asked.
+    started: Option<Rc<[(Id, u32)]>>,
     done: Rc<Done>,
+    /// flight: the enemies that the box of the projectile meets in this frame (sweep).
+    only: Option<Rc<[(Id, u32)]>>,
+    /// servants: where the statue stands.
+    stand: Option<(f64, f64)>,
 }
+/// Frame, place of the box and whom it meets there for the first time.
+type Meets = Vec<(i64, (f64, f64), Vec<Id>)>;
 impl Cast {
+    /// repr of the parent tuple one level further down.
+    fn below(&self, owner: &str, token: &str) -> Rc<str> {
+        if self.parent.len() == 2 {
+            format!("({owner}, {token})").into()
+        } else {
+            format!("{}, {owner}, {token})", &self.parent[..self.parent.len() - 1]).into()
+        }
+    }
     fn plain(actor: usize) -> Cast {
         Cast {
             actor,
@@ -421,12 +602,16 @@ impl Cast {
             hits: RefCell::default(),
             parent: "()".into(),
             point: None,
-            place: None,
+            place: Cell::new(None),
             epoch: 0,
             mode: 0,
             lane: 2,
             snapshot: [0; NSTACK + 1],
             spent: vec![],
+            roster: Rc::from([]),
+            started: None,
+            only: None,
+            stand: None,
             done: Rc::new(Done { pending: Cell::new(0), finished: Cell::new(false), consumed: RefCell::default() }),
         }
     }
@@ -443,6 +628,8 @@ struct DotTick<'c> {
     value: i64,
     period: Dec,
 }
+/// summons.MUZZLE: metres from the cannon to its muzzle.
+const MUZZLE: f64 = 0.9;
 struct Cannon<'c> {
     i: usize,
     serial: Rc<Serial<'c>>,
@@ -458,7 +645,8 @@ struct Cannon<'c> {
 /// SP46 callbacks guarded by the phase token.
 enum P {
     Summon(i64, u8, Option<i64>, Option<Dec>),
-    Create(Rc<str>, u8, Vec<i64>),
+    /// Open key, kind, enemies, grade.
+    Create(Rc<str>, u8, Vec<i64>, usize),
     Predation,
     Hide(u8),
     Wait(i64),
@@ -479,12 +667,37 @@ enum P {
     Bless(bool, usize),
     Step(bool, usize),
     Blow(usize, i64, usize),
+    // boss_tab.py
+    Row(usize, bool, usize),
+    Feed(i64),
+    Raise,
+    Lower,
+    Through,
+    CountBurning,
+    Drink(i64),
+    Kindle(i64),
+    Dread,
+    Sinner,
+    Fanatic,
+    Boast,
+    Stardust,
+    Cure,
+    Grace,
+    NoFlock,
+    Doze,
+    MayWake,
 }
 const DIRECT: u8 = 0;
 const SKILL: u8 = 1;
 const WITHDRAWAL: u8 = 2;
 const NIGHTMARE: u8 = 3;
 const SUMMON_KIND: [&str; 4] = ["direct", "skill", "withdrawal", "nightmare"];
+/// The group of the start, made once and never requested.
+const INTRO: u8 = 4;
+/// Index in Rules::safe.
+const SKILL_SAFE: usize = 0;
+const DOT_SAFE: usize = 1;
+const STATE_SAFE: usize = 2;
 const SOUL: i64 = 220460402;
 
 enum E<'c> {
@@ -529,7 +742,34 @@ enum E<'c> {
     Chase(usize, u32, &'c str, Rc<str>, &'c Append),
     Lost,
     AddAct(Id, u32),
+    /// With the metres that it has walked to somebody hurt.
+    FirstHeal(Id, u32, f64),
+    LandFlight(Id, u32, usize),
+    Stir(Id, u32, i64),
+    Scorch(Box<Scorch>),
+    StatueStart(usize, Rc<Serial<'c>>, i64),
+    StatueClip(Rc<Serial<'c>>, Rc<Cast>, &'c Op, i64),
+    Mend(Id, u32, Dec),
+    MendLand(Id, u32, i64),
     AddBlow(Id, u32, i64, usize),
+    Hunger(usize, i64),
+    Burning(usize, i64, i64),
+    Freeze(usize, i64),
+    Recovered(usize, usize, Dec),
+    // boss_tab.py
+    Statue(i64),
+    Aim,
+    AimOne(Id, u32),
+    Near(Id, u32),
+    Edge,
+    /// Member, its epoch, target and the key of that.
+    MoveOff(usize, u32, Id, Rc<str>),
+    Trap(i64),
+    EndCut(usize),
+    Broken,
+    Whole,
+    Won,
+    BreakOrb(Dec),
 }
 
 struct It {
@@ -588,10 +828,17 @@ macro_rules! note {
     };
 }
 
+/// Who gets the mana of an orb that no member made.
+const CLOCK: i64 = -1;
 const P_SYNC: i32 = -8;
 const P_ASSAULT: i32 = -4;
-const P_END: i32 = 0;
-const P_PHASE: i32 = 2;
+const P_END: i32 = -2;
+const P_PHASE: i32 = 0;
+/// .55 and .56 in Python
+const P_EDGE: i32 = 1;
+const P_NEAR: i32 = 2;
+/// .6 in Python, between .5 and 1
+const P_MOVE: i32 = 3;
 const P_CLOCK: i32 = 4;
 const P_AUTO: i32 = 8;
 const P_READY: i32 = 10;
@@ -600,6 +847,9 @@ const P_CLIP: i32 = 16;
 const P_FINISH: i32 = 20;
 const P_LATE: i32 = 396;
 const P_ENTRY: i32 = 404;
+
+/// Priority .4 of the reference.
+const P_CUT: i32 = -1;
 
 const NEVER: u32 = u32::MAX;
 const ICE: u8 = 0;
@@ -618,6 +868,15 @@ const ICE_HP: i64 = 500;
 const REPEAT_WAIT: Dec = Dec::new(5, -1);
 /// A landing box reaches this far past a member's position.
 const MEMBER_HALF: f64 = 0.5;
+const MARTYR_KILL: i64 = 99_999_999;
+/// Freeze, stone, paralysis: no dodge.
+const HELPLESS: u8 = 1 << 2 | 1 << 3 | 1 << 4;
+const FREEZE: usize = 2;
+/// self.phase after line 2.
+const ASSAULT: u8 = 3;
+const LAST: u8 = 4;
+/// Giver of what a boss takes from a member's stats, in the keys of timed buffs.
+const BOSS: usize = usize::MAX - 1;
 
 pub struct Outcome {
     /// Weighted over the end window, and the plain sum up to the length of the fight.
@@ -628,20 +887,47 @@ pub struct Outcome {
     pub coeff: Vec<f64>,
     pub presses: Vec<(i64, Vec<i64>)>,
     pub overlap: f64,
+    pub tab: Option<Box<TabResult>>,
     pub trace: Option<Box<(Vec<String>, Vec<String>)>>,
 }
 
-/// combat.damage
+/// boss_tab.finish. Times in battle seconds.
+pub struct TabResult {
+    pub won: Option<f64>,
+    pub entry: Option<f64>,
+    pub broken: Option<f64>,
+    pub failed: Option<f64>,
+    pub lost: Option<f64>,
+    pub stage: i64,
+    pub dealt: i64,
+    /// Start of the barrier, seconds until it broke.
+    pub barriers: Vec<(f64, Option<f64>)>,
+    pub fallen: Vec<(i64, f64, i64)>,
+    pub down: Vec<i64>,
+}
+
+/// combat.damage. `element`: factor left by the target's element resistance.
 #[allow(clippy::too_many_arguments)]
-fn damage(atk: i64, defense: i64, coef: f64, crit: f64, weak: f64, bucket: f64, content: f64) -> i64 {
-    (atk.max(1) as f64 / (defense.max(1) as f64).sqrt() * coef * crit * weak * bucket.max(0.0) * content.max(0.0)).floor() as i64
+fn damage(atk: i64, defense: i64, coef: f64, crit: f64, weak: f64, bucket: f64, content: f64, element: f64) -> i64 {
+    (atk.max(1) as f64 / (defense.max(1) as f64).sqrt() * coef * crit * weak * bucket.max(0.0) * content.max(0.0) * element).floor() as i64
+}
+/// Python 3.12 sum() of floats: compensated.
+fn fsum(v: impl IntoIterator<Item = f64>) -> f64 {
+    let mut v = v.into_iter();
+    let (mut sum, mut c) = (v.next().unwrap_or(0.0), 0.0);
+    for x in v {
+        let t = sum + x;
+        c += if sum.abs() >= x.abs() { (sum - t) + x } else { (x - t) + sum };
+        sum = t;
+    }
+    if c != 0.0 && c.is_finite() { sum + c } else { sum }
 }
 /// combat.damage on a member. A halved DEF stays a float.
 fn enemy_damage(atk: i64, defense: f64, rate: i64, bucket: f64, content: f64) -> i64 {
     (atk.max(1) as f64 / defense.max(1.0).sqrt() * (rate as f64 / 1000.0) * bucket.max(0.0) * content.max(0.0)).floor() as i64
 }
-fn weak_factor_of(weak: &[bool], j: Id, bonus: i64) -> f64 {
-    if !weak.is_empty() && weak[j as usize] { 1.1 + bonus as f64 / 1000.0 } else { 1.0 }
+fn weak_factor_of(weak: bool, bonus: i64) -> f64 {
+    if weak { 1.1 + bonus as f64 / 1000.0 } else { 1.0 }
 }
 /// crystal.crystal_damage
 /// Giver of a crystal's buff in the keys of timed buffs.
@@ -671,13 +957,14 @@ impl Foe {
     }
     fn total(&self, code: usize, t: Dec) -> i64 {
         let live = self.debs.iter().filter(|d| d.code == code && t.lt(d.end));
-        live.fold(0, |a, d| if d.higher { a.max(d.v) } else { a + d.v })
+        let own = self.mods.iter().find(|m| m.0 == code).map_or(0, |m| m.1);
+        own + live.fold(0, |a, d| if d.higher { a.max(d.v) } else { a + d.v })
     }
     fn rejection(&self, t: Dec) -> i64 {
         (self.total(ix(200), t) - self.total(ix(201), t) + 50 * self.fire.min(10)).clamp(0, 1000)
     }
-    /// crystal.Enemy.at -> raw defence, void per mille
-    fn at(&self, base: i64, t: Dec) -> (i64, i64) {
+    /// crystal.Enemy.at -> raw defence, void per mille. `up`: per mille that the enemy adds itself.
+    fn at(&self, up: i64, t: Dec) -> (i64, i64) {
         let (mut down, mut void) = (0, 0);
         for s in &self.spans {
             if s.start.le(t) && t.lt(s.end) {
@@ -688,7 +975,7 @@ impl Foe {
                 }
             }
         }
-        (fdiv(base * (1000 - down), 1000).max(0), void)
+        (fdiv(self.base * (1000 + up - down), 1000).max(0), void)
     }
     /// crystal.Enemy.add (void_policy = 'higher')
     fn add(&mut self, void: bool, v: i64, start: Dec, end: Dec, ruin: bool) -> bool {
@@ -951,9 +1238,13 @@ const D1000: Dec = Dec::int(1000);
 impl<'c> Sim<'c> {
     // ---- setup (db_engine.Simulation.__init__ / run) -------------------------------------------
 
-    pub fn new(c: &'c Card, pattern: Option<usize>, hold: bool, seed: i64, trace: bool) -> Sim<'c> {
+    pub fn new(c: &'c Card, pattern: Option<usize>, hold: bool, seed: i64, trace: bool, strength: i64) -> Sim<'c> {
+        assert!(strength == 0 || strength > 0 && c.tab.is_some(), "unsupported: strength without the boss tab");
+        let strength = if strength == 0 { c.strength } else { strength };
         assert!(c.patterned == pattern.is_some(), "card and pattern");
-        let pat = pattern.map(|p| &c.ctx.patterns[p]);
+        let tab = c.tab.as_deref();
+        assert!(tab.is_none_or(|t| pattern == Some(t.index)), "unsupported: a card of the boss tab on another boss");
+        let pat = pattern.map(|p| tab.map_or(&c.ctx.patterns[p], |t| &t.pattern));
         let kind = pat.map_or(9, |p| match p.name.as_str() {
             "빙하" => ICE,
             "기아" => GIA,
@@ -972,6 +1263,17 @@ impl<'c> Sim<'c> {
             st: None,
             busy: Dec::ZERO,
             action_until: Dec::ZERO,
+            immune: Dec::ZERO,
+            grudge: vec![],
+            waiting: Dec::ZERO,
+            spot: None,
+            walking: false,
+            rest: 0.0,
+            going_back: false,
+            walks: 0,
+            away: None,
+            doing: None,
+            chain_until: None,
             tail: Dec::ZERO,
             due: None,
             normal_due: None,
@@ -989,9 +1291,11 @@ impl<'c> Sim<'c> {
             emit: [0; 2],
             skill: vec![],
             cost: vec![],
+            raid: Hurt::default(),
         };
         let mut s = Sim {
             c,
+            party: c.party.iter().map(|x| x.map(|v| fdiv(v * strength, 1000))).collect(),
             pat,
             kind,
             hold_adds: hold,
@@ -1007,6 +1311,7 @@ impl<'c> Sim<'c> {
             free: vec![],
             seq: 0,
             local: None,
+            scorching: false,
             anim: Dec::ZERO,
             nc: c.nc,
             base: vec![0; n * c.nc],
@@ -1025,7 +1330,7 @@ impl<'c> Sim<'c> {
             entered: false,
             uid: 0,
             phase: 0,
-            faith: 0,
+            faith: tab.map_or(0, |t| t.faith),
             hellfire: 0,
             // Its second resonance level starts with 10 stacks.
             resonance: if c.resonance == 0 && pat.is_some_and(|p| p.name == "혜성") { 10 } else { c.resonance },
@@ -1043,6 +1348,7 @@ impl<'c> Sim<'c> {
             cand_at: (NEVER, 0, 0),
             cand: Ids::new(),
             mana: c.start_mana,
+            edge_x: None,
             timer_origin: {
                 let name = pat.map_or("", |p| p.name.as_str());
                 Dec::ZERO.sub(c.pre_battle.iter().find(|x| x.0 == name).expect("pre-battle time").1.expect("unsupported: pre-battle time above 30 s"))
@@ -1080,6 +1386,19 @@ impl<'c> Sim<'c> {
             marked: None,
             taken: vec![],
             rolled: HashMap::new(),
+            member_hits: false,
+            reduction: 0.0,
+            shells: vec![],
+            sat: 0,
+            sat_since: Dec::ZERO,
+            blizzard: false,
+            peace: false,
+            chains: vec![],
+            foe_db: tab.map_or(&c.ctx.foes, |t| &t.foes),
+            raiders: tab.map_or(&c.ctx.raiders, |t| &t.raiders),
+            soul: tab.map_or(SOUL, |t| t.soul),
+            tab,
+            t: Stage::default(),
             trace: trace.then(Default::default),
         };
         for i in 0..if c.follow { c.field } else { 0 } {
@@ -1088,8 +1407,12 @@ impl<'c> Sim<'c> {
                 s.m[i].every = Some(Dec::int(800 + (401.0 * x) as i64).divi(1000));
             }
         }
-        // Measuring changes nothing in the fight, so only a trace runs it.
-        if c.incoming.is_some() && (!s.measure || trace) {
+        s.member_hits = c.incoming.is_some();
+        // Measuring changes nothing in the fight, so only a trace runs it. The boss's own changes always count.
+        // Attacks that only measure change nothing, unless the members look at who strikes or acts.
+        let aim = &c.common.aim;
+        let watched = aim.newborn || aim.last_two || aim.hate.is_some() || aim.add_heal.is_some() || aim.near_once || aim.aerial.is_some();
+        if c.buffs || c.incoming.is_some() && (!s.measure || trace || watched) {
             let raid = pat.expect("pattern").raid.as_ref().expect("unsupported: no enemy attack table");
             s.acts = vec![0; raid.acts.len()];
             s.raid = Some(raid);
@@ -1104,9 +1427,10 @@ impl<'c> Sim<'c> {
         s.refresh();
         // Enemies
         if let Some(p) = pat {
-            let body = c.ctx.foes[&p.instance].body;
+            let body = s.foe_db[&p.instance].body;
             s.put_foe(0, format!("('{}', 'body')", p.name).into(), p.ep, c.line, body, p.instance);
             s.live = Ids::one(0);
+            s.body_defense();
         } else {
             for (k, w) in c.waves.iter().enumerate() {
                 if c.early == Some(k) {
@@ -1251,6 +1575,7 @@ impl<'c> Sim<'c> {
         }
         let overlap = self.overlap();
         self.taken_notes();
+        let tab = self.tab.map(|_| Box::new(self.tab_result()));
         Outcome {
             boss: self.boss.close(c),
             total: self.total.close(c),
@@ -1259,6 +1584,7 @@ impl<'c> Sim<'c> {
             coeff: self.coeff,
             presses: self.presses,
             overlap,
+            tab,
             trace: self.trace,
         }
     }
@@ -1306,6 +1632,7 @@ impl<'c> Sim<'c> {
             E::Begin(p) => self.begin(p),
             E::Check => self.check_clear(true),
             E::Entry => self.enter_line_three(),
+            E::Orb(v, CLOCK, src) => self.mana_delta(v, "clock", src),
             E::Orb(v, who, src) => self.mana_delta(v, who, src),
             E::Break(k) => self.mana_delta(self.c.break_mana[k].1, "clock", "assault_break"),
             E::Sync(i) => self.sync_presence(i),
@@ -1354,6 +1681,10 @@ impl<'c> Sim<'c> {
             E::Dot(d) => self.dot(d),
             E::ServantEnd(i, uid) => self.end_servant(i, Some(uid)),
             E::ServantHit(i, s, shot) => self.servant_attack(i, s, shot),
+            E::StatueStart(i, s, shot) => self.statue_start(i, s, shot),
+            E::StatueClip(s, x, op, shot) => self.statue_clip(s, x, op, shot),
+            E::Stir(n, uid, token) => self.stir(n, uid, token),
+            E::Scorch(x) => self.scorch_tick(x),
             E::ServantFire(i, s, pos, shot) => self.servant_fire(i, s, pos, shot),
             E::Cannon(x) => self.cannon_tick(x),
             E::Front(n) => self.front_trial(n),
@@ -1373,7 +1704,42 @@ impl<'c> Sim<'c> {
             E::Chase(i, epoch, key, ev, a) => self.chase(i, epoch, key, &ev, a),
             E::Lost => self.check_defeat(),
             E::AddAct(n, uid) => self.add_attack(n, uid),
+            E::FirstHeal(n, uid, walked) => self.first_heal(n, uid, walked),
+            E::Mend(n, uid, ready) => self.add_mend(n, uid, ready),
+            E::LandFlight(n, uid, part) => self.land_flight(n, uid, part),
+            E::MendLand(n, uid, serial) => self.mend_land(n, uid, serial),
             E::AddBlow(n, uid, serial, k) => self.add_land(n, uid, serial, k),
+            E::Hunger(i, token) => self.hunger_tick(i, token),
+            E::Burning(i, token, left) => self.burn_tick(i, token, left),
+            E::Freeze(i, n) => self.freeze_cost(i, n),
+            E::Recovered(i, k, end) => {
+                if self.m[i].raid.until[k].eq(end) {
+                    self.m[i].raid.ail &= !(1 << k);
+                }
+            }
+            E::Statue(n) => self.statue(n),
+            E::Aim => self.aim(),
+            E::AimOne(n, uid) => self.aim_one(n, uid),
+            E::Near(n, uid) => self.near_look(n, uid),
+            E::Edge => self.mark_edge(),
+            E::MoveOff(i, epoch, j, key) => self.move_off(i, epoch, j, &key),
+            E::Trap(n) => self.trap(n),
+            E::EndCut(code) => self.end_cut(code),
+            E::Broken => self.break_assault(),
+            // After the hits of the same instant.
+            E::Whole => {
+                if self.phase == ASSAULT && !self.t.break_queued {
+                    self.t.failed = Some(self.now);
+                    note!(self, "assault_failed", "");
+                    self.q.clear();
+                }
+            }
+            E::Won => {
+                self.t.won = Some(self.now);
+                note!(self, "won", "");
+                self.q.clear();
+            }
+            E::BreakOrb(v) => self.mana_delta(v, "clock", "assault_break"),
         }
     }
 
@@ -1490,6 +1856,10 @@ impl<'c> Sim<'c> {
         }
         match it.scale {
             Scale::Stack(k) => self.stk(it.a, k),
+            Scale::Hp(lo, hi, a, b) if self.c.common.foes.hp_link => {
+                (a + (self.m[it.a].hp.f64().max(lo).min(hi) - lo) / (hi - lo) * (b - a) + 1e-6).floor() as i64
+            }
+            Scale::Hp(..) => 0,
             _ => 1,
         }
     }
@@ -1556,15 +1926,16 @@ impl<'c> Sim<'c> {
         if let Some(s) = self.m[i].st {
             return s;
         }
-        let (p, own) = (&self.c.prof[i], &self.c.party[i]);
+        let (p, own) = (&self.c.prof[i], &self.party[i]);
         let b = |k: usize| self.vals[i * self.nc + k];
         let d = fdiv(own[1] * (1000 + b(ix(20)) - b(ix(21))), 1000);
         let st = &self.m[i].stacks;
+        let crest = self.c.common.crest;
         let s = Stats {
-            atk: fdiv(own[0] * (1000 + b(ix(10)) - b(ix(11)) + b(ix(14))), 1000) + fdiv(d * b(ix(160)), 1000),
+            atk: fdiv(own[0] * (1000 + b(ix(10)) - b(ix(11)) + b(ix(14)) + crest * st[IMPACT]), 1000) + fdiv(d * b(ix(160)), 1000),
             defence: d,
             hp: fdiv(own[2] * (1000 + b(ix(80)) - b(ix(81))), 1000).max(1),
-            crit: p.crit + b(ix(30)) - b(ix(31)),
+            crit: p.crit + b(ix(30)) - b(ix(31)) + crest * st[PASSION] + self.c.common.bond.get(i).map_or(0, |b| b.0),
             crit_damage: p.crit_damage + b(ix(32)) - b(ix(33)),
             dodge: p.dodge + b(ix(70)),
             eff: b(ix(120)) - b(ix(121)) + 10 * (st[PASSION] + st[IMPACT]).min(20),
@@ -1595,7 +1966,8 @@ impl<'c> Sim<'c> {
                 let Some(g) = c.prof[i].gauge else { return };
                 let base = Dec::int(fdiv(g * v, 1000));
                 let eff = self.stats(i).eff;
-                self.m[i].gauge = self.m[i].gauge.add(base.muli(1000 + eff).divi(1000));
+                let value = self.bonded(i, base.muli(1000 + eff).divi(1000));
+                self.m[i].gauge = self.m[i].gauge.add(value);
             }
             Give::Value(code, v) => {
                 assert!(*code < NSTACK, "start channel");
@@ -1636,7 +2008,11 @@ impl<'c> Sim<'c> {
     }
     /// The second HP line is gone: assault entry, once per battle, after everything else at that instant.
     fn enter_line_three(&mut self) {
+        if self.entered {
+            return;
+        }
         self.entered = true;
+        self.t.entry = Some(self.now);
         let (now, line, cleanse) = (self.now, self.c.line, self.c.entry_cleanse);
         let f = self.foe_mut(0);
         f.hp = line;
@@ -1644,6 +2020,9 @@ impl<'c> Sim<'c> {
             f.cleanse(now);
         }
         note!(self, "assault_entry", "{}", cleanse as u8);
+        if let Some(tab) = self.tab {
+            self.enter_assault(tab);
+        }
     }
     fn phase_flags(&mut self, flags: u8, cleanse: bool) {
         let now = self.now;
@@ -1672,15 +2051,34 @@ impl<'c> Sim<'c> {
             until: [Dec::ZERO; 7],
             any_until: false,
             fire: 0,
+            base: self.c.defense,
+            blessed: (Dec::ZERO, 0),
+            mods: vec![],
             debs: vec![],
             spans: vec![],
             hp,
             hp_max: hp,
             body,
             enemy,
+            grade: 0,
+            intro: false,
+            entered: false,
+            fresh: false,
             loc: (0.0, 0.0, 0.0),
+            aim: None,
+            stroll: None,
+            rest: Dec::ZERO,
+            rests: 0,
+            flight: None,
+            scorch: 0,
+            crumbles: 0,
+            holds: 0,
+            petrified: None,
+            heat: vec![],
+            struck: None,
             acts: 0,
             repeats: 0,
+            jams: 0,
             pt: (NEVER, (0.0, 0.0)),
         });
         if self.pat.is_none() {
@@ -1723,11 +2121,16 @@ impl<'c> Sim<'c> {
             [ix(1061), ix(1062), ix(1063), ix(1064)],
         ];
         let c = UP[s];
-        let a = (base + self.v(i, ix(1001)) - self.v(i, ix(1002)) + self.v(i, c[0]) - self.v(i, c[1])).max(0);
+        let own = if i == BOSS { 0 } else { self.v(i, ix(1001)) - self.v(i, ix(1002)) + self.v(i, c[0]) - self.v(i, c[1]) };
+        let a = (base + own).max(0);
         let r = (e.ep[s - 1] + e.acc[s] + e.total(ix(1003), t) - e.total(ix(1004), t) + e.total(c[2], t) - e.total(c[3], t)).max(0);
         let p = (a - r).clamp(0, 1000);
         let key = self.key(j);
-        if !self.chance(self.c.ids[i], k, src, ev, "status", &*key, p) {
+        let ok = match i {
+            BOSS => self.chance("'facility'", k, src, ev, "status", &*key, p),
+            _ => self.chance(self.c.ids[i], k, src, ev, "status", &*key, p),
+        };
+        if !ok {
             return "resisted";
         }
         if k != 101 {
@@ -1735,6 +2138,9 @@ impl<'c> Sim<'c> {
             e.until[s] = until;
             e.any_until = true;
             e.acc[s] += 200;
+        }
+        if s == FREEZE && j == 0 && self.tab.is_some() {
+            self.retime();
         }
         "applied"
     }
@@ -1826,6 +2232,11 @@ impl<'c> Sim<'c> {
         }
     }
     fn remove_add(&mut self, n: Id, kill: bool) {
+        let energy = match (kill, self.tab, self.main()) {
+            (true, Some(t), _) => t.adds[&self.foe(n).enemy].drop,
+            (true, _, Some(Main { drop: Some(d), .. })) => d[&self.foe(n).enemy],
+            _ => 0,
+        };
         self.cand_at.0 = NEVER;
         self.adds.retain(|a| a.0 != n);
         self.foes[n as usize] = None;
@@ -1833,11 +2244,44 @@ impl<'c> Sim<'c> {
         if kill {
             self.check_clear(false);
         }
+        if energy != 0 {
+            self.mana_orb(Dec::int(energy).divi(1000), CLOCK, "enemy_drop");
+        }
     }
     fn credit_clip(&mut self, n: Id, value: i64, actor: Option<usize>, ev: Option<&Ev>) {
+        // Damage over time passes the barrier: this call only, not what follows from it.
+        let past = std::mem::take(&mut self.scorching);
         if n != 0 && self.pat.is_none() {
             self.total.add(value, self.now, self.c);
             return;
+        }
+        let late = self.late();
+        if n != 0 && late != Late::Off && self.local.is_some() && value as f64 >= self.foe(n).hp {
+            // late_death.py: it stays a target like any other until the chain ends
+            let e = self.foe_mut(n);
+            let left = std::mem::take(&mut e.hp);
+            let key = e.key.clone();
+            self.total.add(left as i64, self.now, self.c);
+            if self.t.dying.iter().all(|d| d.0 != n) {
+                let cause = Ev::Death(&key, ev).text(self.c);
+                self.t.dying.push((n, key, actor, cause));
+            }
+            return;
+        }
+        let mut value = value;
+        if n == 0 && self.tab.is_some() {
+            if self.t.barrier != 0 && !past {
+                let used = value.min(self.t.barrier);
+                self.t.barrier -= used;
+                value -= used;
+                if self.t.barrier == 0 {
+                    self.break_barrier();
+                }
+                if value <= 0 {
+                    return;
+                }
+            }
+            self.t.dealt += value.min((self.foe(0).hp as i64).max(0));
         }
         if n == 0 && self.ice != 0 {
             self.ice = (self.ice - value.div_euclid(ICE_HP)).max(0);
@@ -1847,30 +2291,84 @@ impl<'c> Sim<'c> {
         e.hp -= value as f64;
         let left = e.hp;
         self.total.add(credited, self.now, self.c);
+        if value > 0 {
+            self.crumble(n);
+        }
         if n != 0 {
             if left <= 0.0 {
                 let victim = self.key(n);
-                self.remove_add(n, true);
-                let cause = Ev::Death(&victim, ev);
-                if let Some(i) = actor {
-                    self.notify(Topic::DestroyEnemy, Who::M(i), &cause, Note::default());
-                }
-                self.notify(Topic::DeadEnemy, actor.map_or(Who::None, Who::M), &cause, Note::default());
+                self.fell(n, actor, &Ev::Death(&victim, ev));
             }
         } else {
             self.boss.add(value, self.now, self.c);
-            if self.phase == 1 && left <= 0.0 {
-                self.foe_mut(0).hp += self.c.line;
-                self.phase = 2;
-                self.at(self.now, P_PHASE, E::Begin(2));
-            }
-            if self.foe(0).hp <= 0.0 {
-                if self.phase == 2 && !self.entry_queued {
-                    self.entry_queued = true;
-                    self.at(self.now, P_ENTRY, E::Entry);
+            self.body_lines();
+        }
+    }
+    /// A minion without HP goes, and those who wait for it hear of it.
+    fn fell(&mut self, n: Id, actor: Option<usize>, cause: &Ev) {
+        self.remove_add(n, true);
+        if let Some(i) = actor {
+            self.notify(Topic::DestroyEnemy, Who::M(i), cause, Note::default());
+        }
+        self.notify(Topic::DeadEnemy, actor.map_or(Who::None, Who::M), cause, Note::default());
+    }
+    /// What an emptied HP line of the boss starts.
+    fn body_lines(&mut self) {
+        let left = self.foe(0).hp;
+        if self.phase >= ASSAULT {
+            if left <= 0.0 {
+                self.foe_mut(0).hp = 1.0;
+                if !self.t.break_queued {
+                    self.t.break_queued = true;
+                    self.at(self.now, P_ENTRY, if self.phase == ASSAULT { E::Broken } else { E::Won });
                 }
-                // The assault body has its own pool, whose size is not modelled.
-                self.foe_mut(0).hp = if self.entered { self.c.line } else { 1.0 };
+            }
+            return;
+        }
+        let line = self.phase;
+        let waits = matches!(self.late(), Late::Carry | Late::Full);
+        if line == 1 && left <= 0.0 && (waits || self.tab.is_some()) {
+            self.foe_mut(0).hp = 0.0; // every line has its own HP: what is left of the hit is gone
+            if waits && self.local.is_some() {
+                self.t.over = Some(self.t.over.unwrap_or(0.0) - left);
+                return;
+            }
+        }
+        if line == 1 && left <= 0.0 {
+            self.foe_mut(0).hp += self.c.line;
+            self.phase = 2;
+            self.at(self.now, P_PHASE, E::Begin(2));
+        }
+        if self.foe(0).hp <= 0.0 {
+            if self.phase == 2 && !self.entry_queued {
+                self.entry_queued = true;
+                self.at(self.now, P_ENTRY, E::Entry);
+            }
+            // The assault body has its own pool, whose size is not modelled.
+            self.foe_mut(0).hp = if self.entered { self.c.line } else { 1.0 };
+        }
+        if self.phase != line {
+            self.body_defense();
+        }
+    }
+    /// LateDeath.settle: the chain is over, what it emptied falls now.
+    fn settle(&mut self) {
+        for (n, key, actor, cause) in std::mem::take(&mut self.t.dying) {
+            // a death before may have removed it already
+            if self.adds.iter().any(|a| a.0 == n) && self.key(n) == key {
+                self.fell(n, actor, &Ev::Text(&cause));
+            }
+        }
+        if let Some(over) = self.t.over.take() {
+            self.body_lines();
+            if self.late() == Late::Carry && over != 0.0 {
+                let e = self.foe_mut(0);
+                let had = e.hp;
+                e.hp -= over;
+                if self.tab.is_some() {
+                    self.t.dealt += over.min(had) as i64;
+                }
+                self.body_lines();
             }
         }
     }
@@ -1878,13 +2376,32 @@ impl<'c> Sim<'c> {
     // ---- SP46 (sp46.Patterns, spatial.Spatial, db_contract) -------------------------------------
 
     fn later(&mut self, delay: Dec, p: P) {
-        self.at(self.now.add(delay), P_PHASE, E::Phase(self.phase, p));
+        let t = if self.t.slow.is_empty() { self.now.add(delay) } else { self.battle_at(self.boss_now().add(delay)) };
+        self.at(t, P_PHASE, E::Phase(self.phase, p));
     }
     fn begin(&mut self, phase: u8) {
+        self.t.barrier = 0;
+        let group = self.start_group();
+        if phase == 1 && !group.is_empty() {
+            let roster: Vec<i64> = group.iter().map(|x| x.0).collect();
+            let key = format!("('{}', 0, 'intro', 0, 0", self.pat.expect("pattern").name);
+            self.create(&key, INTRO, &roster, 0);
+        }
         self.begin_pattern(phase);
         if self.raid.is_some() {
-            (self.idle, self.normal_end) = (Dec::ZERO, self.now);
+            self.start_script();
             self.step(false, 0);
+        }
+        self.rebase();
+    }
+    fn start_script(&mut self) {
+        (self.idle, self.normal_end) = (Dec::ZERO, self.boss_now());
+    }
+    /// The walk of a phase counts in boss time.
+    fn rebase(&mut self) {
+        if !self.t.slow.is_empty() {
+            self.move_start = self.boss_now().f64();
+            self.pose_gen += 1;
         }
     }
     fn begin_pattern(&mut self, phase: u8) {
@@ -1917,6 +2434,9 @@ impl<'c> Sim<'c> {
                 self.later(d(64, -1), P::Burn);
                 self.later(d(372, -1), P::Burn);
                 self.later(d(622, -1), P::Summon(1, SKILL, Some(6), Some(d(575, -2))));
+                if let Some((_, starts)) = self.main().and_then(|m| m.heart.as_ref()) {
+                    starts.iter().for_each(|t| self.later(*t, P::CountBurning));
+                }
             }
             PURGATORY => self.later(d(7, 0), P::Hide(NIGHTMARE)),
             ANGEL if first => {
@@ -1951,10 +2471,11 @@ impl<'c> Sim<'c> {
                 self.later(d(3709, -2), P::CometLoop);
             }
             GOSPEL if first => {
-                if self.trace.is_some() {
+                if self.trace.is_some() || self.c.buffs {
                     let word = |s: &str| word(format!("('combat/{}', ('boss', 'revelation', 0, '{s}'), 0)", self.seed).as_bytes());
                     let (a, b) = (word("PeaceMind"), word("Critical"));
-                    note!(self, "revelation", "{}", if (b, "Critical") < (a, "PeaceMind") { "Critical" } else { "PeaceMind" });
+                    self.peace = (b, "Critical") >= (a, "PeaceMind");
+                    note!(self, "revelation", "{}", if self.peace { "PeaceMind" } else { "Critical" });
                 }
                 self.later(d(5376, -2), P::Gospel);
             }
@@ -1964,11 +2485,17 @@ impl<'c> Sim<'c> {
     fn pattern_call(&mut self, p: P) {
         let c = self.c;
         let d = |c: i64, e: i32| Dec::new(c, e);
+        if matches!(p, P::Blow(..) | P::Bless(..) | P::Dread | P::Sinner | P::Fanatic | P::Grace | P::Cure | P::Boast | P::Stardust) && self.jam().is_some() && self.numb(0) {
+            return; // a frame of a motion of a petrified or paralysed boss
+        }
         match p {
             P::Summon(cmd, kind, r, delay) => self.summon(cmd, kind, r, delay),
-            P::Create(key, kind, roster) => self.create(&key, kind, &roster),
+            P::Create(key, kind, roster, grade) => self.create(&key, kind, &roster, grade),
             P::Predation => {
                 if c.reactions {
+                    if c.buffs {
+                        self.feed(3 + self.adds.len() as i64);
+                    }
                     self.satiety += 3 + self.adds.len() as i64;
                     note!(self, "predation", "{}|{}", self.adds.len(), self.satiety);
                     for (n, _) in self.adds.clone() {
@@ -1978,11 +2505,14 @@ impl<'c> Sim<'c> {
             }
             P::Hide(kind) => self.hide(kind),
             P::Wait(timeout) => {
+                let timeout = if self.phase < ASSAULT { timeout } else { self.t.clear_limit };
                 self.waiting = true;
                 note!(self, "wait", "{}|{timeout}", self.eligible_adds().len());
                 self.at(self.now.addi(timeout), P_LATE, E::Check);
                 self.check_clear(false);
             }
+            // boss_tab: what burns our mana gives the hellfire instead.
+            P::Burn if self.heart().is_some() => {}
             P::Burn => {
                 self.set_fire(self.hellfire + c.burn_gain);
                 note!(self, "burn", "{}", self.hellfire);
@@ -1990,7 +2520,7 @@ impl<'c> Sim<'c> {
             P::Resume => self.resume_boss(),
             P::Appeal(a) => {
                 if c.reactions && !self.live.is_empty() {
-                    self.later(d(5, 0), P::Bless(a, self.faith));
+                    self.later(d(5, 0), P::Bless(a, self.level_of_faith()));
                 }
             }
             P::Bless(a, level) => self.bless(a, level),
@@ -2002,9 +2532,9 @@ impl<'c> Sim<'c> {
                 if c.reactions {
                     self.faith = count.min(5) as usize;
                 }
-                note!(self, "faith", "{count}|{}", self.faith);
+                note!(self, "faith", "{count}|{}", self.level_of_faith());
             }
-            P::AngelSkill => self.summon(1, SKILL, Some(c.ctx.faith[self.faith]), Some(d(713, -2))),
+            P::AngelSkill => self.summon(1, SKILL, Some(c.ctx.faith[self.level_of_faith()]), Some(d(713, -2))),
             P::AngelLoop => {
                 if self.phase == 1 {
                     self.faith_check();
@@ -2018,7 +2548,8 @@ impl<'c> Sim<'c> {
                 }
             }
             P::Resonate(delta) => self.resonate(delta),
-            P::Pulsation => self.resonate(if c.barrier_survives { 50 } else { fdiv(self.resonance, 2) - self.resonance }),
+            P::Pulsation if self.tab.is_some_and(|t| t.barrier.is_some()) => {}
+            P::Pulsation => self.pulsation(),
             P::Meteor(shower) => {
                 let level = (self.resonance / 10).min(5) as usize;
                 let (n, t) = if shower { (c.ctx.shower[level], d(262, -2)) } else { (c.ctx.meteor[level], d(30033, -4)) };
@@ -2035,6 +2566,7 @@ impl<'c> Sim<'c> {
             }
             P::Absorb => {
                 let all: Vec<Id> = self.adds.iter().map(|a| a.0).filter(|&n| self.foe(n).hp > 0.0).collect();
+                self.t.eaten = all.len() as i64;
                 note!(self, "comet_absorb", "{}", all.len());
                 for n in all {
                     self.remove_add(n, false);
@@ -2044,7 +2576,29 @@ impl<'c> Sim<'c> {
                 self.summon(1, SKILL, Some(12), Some(d(46667, -4)));
                 self.later(d(5778, -2), P::Gospel);
             }
+            P::Row(list, looped, n) => self.row(list, looped, n),
+            P::Feed(n) => self.feed(n),
+            P::CountBurning => {
+                let x = self.heart().expect("heart");
+                let n = self.fires().len() as i64;
+                self.later(x.absorb.sub(x.count), P::Drink(x.base + n));
+            }
+            // BurnHeart: our mana stops one stack of hellfire per whole mana and is gone.
+            P::Drink(planned) => {
+                let taken = Dec::int(planned).min(self.mana);
+                self.mana = self.mana.sub(taken);
+                ev!(self, "mana", "clock", "{}|burnheart", Dec::ZERO.sub(taken));
+                self.later(self.heart().expect("heart").delay, P::Kindle(planned - taken.floor()));
+            }
+            P::Kindle(n) => {
+                self.set_fire(self.hellfire + n);
+                note!(self, "burn", "{}|{n}", self.hellfire);
+            }
+            p => self.gimmick(p, self.tab.expect("boss tab")),
         }
+    }
+    fn pulsation(&mut self) {
+        self.resonate(if self.c.barrier_survives { 50 } else { fdiv(self.resonance, 2) - self.resonance });
     }
     fn schedule_comet(&mut self, delay: Dec) {
         if self.c.review43 {
@@ -2077,13 +2631,27 @@ impl<'c> Sim<'c> {
     fn bless(&mut self, a: bool, level: usize) {
         let mut ids: Vec<(f64, Id)> = self.live.iter().filter(|&&n| n != 0).map(|&n| (self.foe(n).hp / self.foe(n).hp_max, n)).collect();
         ids.sort_by(|x, y| fcmp(&x.0, &y.0));
-        for &(_, n) in ids.iter().take(if a { 1 + level } else { usize::MAX }) {
+        ids.truncate(if a { 1 + level } else { usize::MAX });
+        if a && self.c.buffs {
+            ids.iter().for_each(|x| self.raise(x.1, level));
+        }
+        for &(_, n) in &ids {
             self.heal_enemy(n, BLESS[level]);
         }
     }
+    /// The stat part of Appeal001A.
+    fn raise(&mut self, n: Id, level: usize) {
+        let (up, seconds) = self.c.ctx.blessing[level];
+        self.foe_mut(n).blessed = (self.now.addi(seconds), up);
+    }
     fn heal_enemy(&mut self, n: Id, rate: i64) {
         let e = self.foe_mut(n);
+        let old = e.hp;
         e.hp = e.hp_max.min(e.hp + divmod(e.hp_max * rate as f64, 1000.0).0);
+        let gain = e.hp - old;
+        if n == 0 && self.tab.is_some() {
+            self.t.dealt -= gain as i64;
+        }
     }
     fn set_fire(&mut self, stacks: i64) {
         self.hellfire = stacks.min(10);
@@ -2094,7 +2662,7 @@ impl<'c> Sim<'c> {
         }
     }
     fn eligible_adds(&self) -> Vec<Id> {
-        self.adds.iter().filter(|a| self.held_kind == WITHDRAWAL || a.1 == SOUL).map(|a| a.0).collect()
+        self.adds.iter().filter(|a| self.held_kind == WITHDRAWAL || a.1 == self.soul).map(|a| a.0).collect()
     }
     fn hide(&mut self, kind: u8) {
         self.held_kind = kind;
@@ -2120,6 +2688,12 @@ impl<'c> Sim<'c> {
         }
     }
     fn check_clear(&mut self, expired: bool) {
+        if self.t.asleep {
+            if self.t.sleep_over && self.adds.is_empty() {
+                self.wake();
+            }
+            return;
+        }
         if !self.waiting {
             return;
         }
@@ -2132,6 +2706,16 @@ impl<'c> Sim<'c> {
         note!(self, if hunger { "reappear" } else { "absorb" }, "{}", left.len());
         if !hunger && self.c.reactions {
             self.set_fire(left.len() as i64);
+            if !left.is_empty() && self.c.buffs {
+                match self.tab {
+                    // The cut is a HigherValue buff: a smaller second one changes nothing.
+                    Some(tab) => {
+                        self.t.absorbed = self.t.absorbed.max(left.len() as i64);
+                        self.reduction = (self.t.absorbed * tab.absorb_taken) as f64 / 1000.0;
+                    }
+                    None => self.reduction = 0.025 * left.len() as f64,
+                }
+            }
             for n in left {
                 self.remove_add(n, false);
             }
@@ -2158,10 +2742,13 @@ impl<'c> Sim<'c> {
         if self.c.reactions {
             self.phase_flags(0, false);
         }
-        if let Some(raid) = self.raid {
+        if self.phase >= ASSAULT {
+            self.go_on();
+        } else if let Some(raid) = self.raid {
             let first = &raid.scripts[self.phase as usize - 1].0;
             self.step(false, first.iter().position(|s| matches!(s, Step::Hide)).expect("hidden step") + 1);
         }
+        self.rebase();
     }
     fn summon(&mut self, cmd: i64, kind: u8, r: Option<i64>, delay: Option<Dec>) {
         let pat = self.pat.expect("pattern");
@@ -2190,12 +2777,18 @@ impl<'c> Sim<'c> {
         let key = format!("('{}', {}, '{}', {cmd}, {index}", pat.name, self.phase, SUMMON_KIND[kind as usize]);
         note!(self, "request", "{key})|{r}|{n}");
         let roster = roster[..roster.len().min(n as usize)].to_vec();
+        // The level of the boss counts when the skill starts, not when the minions appear.
+        let growth = self.tab.and_then(|t| t.growth).filter(|g| kind == SKILL && cmd == g.cmd);
+        let grade = growth.map_or(0, |g| {
+            let level = if g.resonance { fdiv(self.resonance, 10) } else { self.level_of_faith() as i64 };
+            1 + (level as usize).min(g.levels - 1)
+        });
         match delay {
-            Some(t) => self.later(t, P::Create(key.into(), kind, roster)),
-            None => self.create(&key, kind, &roster),
+            Some(t) => self.later(t, P::Create(key.into(), kind, roster, grade)),
+            None => self.create(&key, kind, &roster, grade),
         }
     }
-    fn create(&mut self, key: &str, kind: u8, roster: &[i64]) {
+    fn create(&mut self, key: &str, kind: u8, roster: &[i64], grade: usize) {
         let c = self.c;
         let pat = self.pat.expect("pattern");
         for (j, &enemy) in roster.iter().enumerate() {
@@ -2205,17 +2798,30 @@ impl<'c> Sim<'c> {
             if c.one_strong {
                 hp += if j == 0 { hp / 2 * (roster.len() as i64 - 1) } else { -(hp / 2) };
             }
-            let body = c.ctx.foes.get(&enemy).unwrap_or_else(|| panic!("unsupported: enemy {enemy}")).body;
+            let body = self.foe_db.get(&enemy).unwrap_or_else(|| panic!("unsupported: enemy {enemy}")).body;
             self.put_foe(n, format!("{key}, {j})").into(), pat.ep_add, hp as f64, body, enemy);
-            let (x, z) = self.point(0);
-            let (dx, dz) = if kind != DIRECT {
-                c.ctx.summon[j]
+            let (x, z) = if kind == INTRO {
+                self.start_group()[j].1
             } else {
-                let (x, z) = c.ctx.set[j];
-                (x + if self.kind == GIA || self.kind == ANGEL { 10.0 } else { 0.0 } + if c.review43c { 3.0 } else { 0.0 }, z)
+                let (x, z) = self.point(0);
+                let (dx, dz) = if kind != DIRECT {
+                    c.ctx.summon[j]
+                } else {
+                    let (x, z) = c.ctx.set[j];
+                    (x + if self.kind == GIA || self.kind == ANGEL { 10.0 } else { 0.0 } + if c.review43c { 3.0 } else { 0.0 }, z)
+                };
+                (x + dx, z + dz)
             };
             let t = self.nowf;
-            self.foe_mut(n).loc = (x + dx, z + dz, t);
+            self.foe_mut(n).loc = (x, z, t);
+            self.foe_mut(n).intro = kind == INTRO;
+            if let Some(tab) = self.tab {
+                let row = &tab.adds[&enemy];
+                let own = row.nums[grade];
+                let e = self.foe_mut(n);
+                (e.base, e.ep, e.grade) = (own.defense, row.ep, grade);
+                (e.hp, e.hp_max) = (own.hp as f64, own.hp as f64);
+            }
         }
         let mut live = Ids::new();
         self.adds.iter().for_each(|a| live.push(a.0));
@@ -2224,9 +2830,24 @@ impl<'c> Sim<'c> {
         }
         self.set_live(live);
         note!(self, "spawn", "{key})|{}", roster.len());
-        if self.raid.is_some() {
+        if self.raid.is_some() && self.member_hits {
             let k = self.adds.len() - roster.len();
             for (n, enemy) in self.adds[k..].to_vec() {
+                let (row, uid) = (self.raiders.get(&enemy), self.foe(n).uid);
+                if c.common.aim.near_once {
+                    self.near_look(n, uid);
+                }
+                let mends = c.common.aim.add_heal.is_some() && row.is_some_and(|r| r.mend.is_some());
+                let wait = row.map_or(Dec::new(21, -1), |r| r.interval);
+                if (c.common.aim.newborn || c.common.aim.last_two) && enemy != self.soul {
+                    self.foe_mut(n).fresh = true;
+                    if row.is_none_or(|r| r.hits.is_empty()) && !mends {
+                        self.at(self.now.add(wait), P_AUTO, E::FirstHeal(n, uid, 0.0));
+                    }
+                }
+                if mends {
+                    self.at(self.now, P_AUTO, E::Mend(n, uid, self.now.add(wait)));
+                }
                 self.add_walk(n, enemy);
             }
         }
@@ -2237,7 +2858,15 @@ impl<'c> Sim<'c> {
         if self.pose_at == (self.now_id, self.pose_gen) {
             return self.pose_v;
         }
-        let t = self.nowf - self.move_start;
+        let now = if self.t.slow.is_empty() { self.nowf } else { self.boss_now().f64() };
+        if self.phase >= ASSAULT {
+            let moved: Vec<(f64, bool)> =
+                self.t.walks.iter().map(|&(a, d, speed)| (speed * d.min((now - a).max(0.0)), a <= now && now < a + d)).collect();
+            self.pose_at = (self.now_id, self.pose_gen);
+            self.pose_v = (self.origin.0 - fsum(moved.iter().map(|m| m.0)), self.origin.1, moved.iter().any(|m| m.1));
+            return self.pose_v;
+        }
+        let t = now - self.move_start;
         let (mut dist, mut moving) = (0.0, false);
         if self.motion != 0 && t >= 0.0 {
             let m = &self.pat.expect("pattern").moves[self.motion as usize - 1];
@@ -2274,27 +2903,248 @@ impl<'c> Sim<'c> {
             return e.pt.1;
         }
         let (x, z, t) = e.loc;
-        let p = if self.hold_adds || e.enemy == SOUL {
+        let p = if self.hold_adds && !(e.intro && self.main().is_some()) || e.enemy == self.soul {
             (x, z)
+        } else if let Some([x, z, t, goal, speed]) = e.stroll {
+            let way = (goal - x).abs().min((self.nowf - t).max(0.0) * speed);
+            (x + if goal > x { way } else { -way }, z)
+        } else if self.walk().is_some() {
+            let (aim, own) = (e.aim, self.foe_db[&e.enemy].speed);
+            // Not aimed yet: straight ahead, for less than half a second.
+            let [x, z, t, gx, gz, speed] = match aim {
+                Some(a) => a,
+                None => [x, z, t + self.rises(n), x.min(self.face(0).0), z, own],
+            };
+            let length = hypot(x - gx, z - gz);
+            let k = ((self.nowf - t).max(0.0) * speed / if length != 0.0 { length } else { 1.0 }).min(1.0);
+            (x + (gx - x) * k, z + (gz - z) * k)
         } else {
             let (width, [typ, reach, depth, low, high]) = (e.body.b[2], e.body.attack);
-            let speed = self.c.ctx.foes[&e.enemy].speed;
+            let (speed, stays) = (self.foe_db[&e.enemy].speed, self.stays(n));
             let bx = self.pose().0;
+            let (far, c_far) = (self.far_shot(n), self.c.common.aim.far);
             let stop = if typ == 1.0 {
                 (if reach != 0.0 { reach } else { high }) * 0.8
             } else {
                 low.max(high * 0.8)
             };
             let goal = bx - 5.5 + width / 2.0 + stop;
-            let length = (x - goal).max(0.0);
-            let dz = (z.abs() - depth / 2.0).max(0.0);
+            let (mut x, mut spent) = (x, (self.nowf - t - self.rises(n)).max(0.0));
+            let into = self.outside(n, Some(x));
+            let walks_in = spent < into;
+            if walks_in {
+                x -= c_far.map_or(0.0, |f| f.into) * spent;
+            } else if into > 0.0 {
+                (x, spent) = (self.edge(), spent - into);
+            }
+            let length = match far {
+                _ if walks_in || stays => 0.0,
+                Some(shot) => x - self.shot_goal(shot, x, bx - 5.5 + width / 2.0),
+                None => (x - goal).max(0.0),
+            };
+            let dz = if walks_in || stays { 0.0 } else { (z.abs() - depth / 2.0).max(0.0) };
             let far = hypot(length, dz);
-            let ratio = ((self.nowf - t).max(0.0) * speed / if far != 0.0 { far } else { 1.0 }).max(0.0).min(1.0);
+            let ratio = (spent * speed / if far != 0.0 { far } else { 1.0 }).max(0.0).min(1.0);
             (x - length * ratio, z - (if z > 0.0 { dz } else { -dz }) * ratio)
         };
         let id = self.now_id;
         self.foe_mut(n).pt = (id, p);
         p
+    }
+    /// far_adds: (nearest, farthest, free part) of a minion that shoots, None for all others.
+    fn far_shot(&self, n: Id) -> Option<(f64, f64, f64)> {
+        let Far { double, free, .. } = self.c.common.aim.far?;
+        let [typ, _, _, low, high] = self.foe(n).body.attack;
+        let (low, high) = (double * low, double * high);
+        (typ == 2.0).then_some((low, high, free * (high - low)))
+    }
+    /// Where on the x axis it goes. front = edge of its target. Too near: back, but not past the edge of the battle area.
+    fn shot_goal(&mut self, (low, high, free): (f64, f64, f64), x: f64, front: f64) -> f64 {
+        if x > front + high - free {
+            front + high - free
+        } else if x >= front + low + free {
+            x
+        } else {
+            (front + low + free).min(x.max(self.edge()))
+        }
+    }
+    /// The boss is looked at every two seconds.
+    fn mark_edge(&mut self) {
+        let far = self.c.common.aim.far.expect("far_adds");
+        self.edge_x = Some(self.pose().0 + self.c.common.aim.edge);
+        self.at(self.now.add(far.every), P_EDGE, E::Edge);
+    }
+    fn edge(&mut self) -> f64 {
+        self.edge_x.unwrap_or_else(|| self.pose().0 + self.c.common.aim.edge)
+    }
+    /// Seconds until minion n is inside the battle area, 0 when it is. x: another place than its own now.
+    fn outside(&mut self, n: Id, x: Option<f64>) -> f64 {
+        let Some(far) = self.c.common.aim.far else { return 0.0 };
+        let e = self.foe(n);
+        if e.enemy == self.soul {
+            return 0.0;
+        }
+        let holds = self.hold_adds && !(e.intro && self.main().is_some());
+        let rise = if x.is_none() { self.rising(n) } else { 0.0 };
+        let left = if holds { 0.0 } else { x.unwrap_or_else(|| self.point(n).0) - self.edge() };
+        rise + if left > 1e-6 { left / far.into } else { 0.0 }
+    }
+    /// spatial.rises: seconds a harpy rises after its birth, before it does anything else.
+    fn rises(&self, n: Id) -> f64 {
+        let e = self.foe(n);
+        self.c.common.aim.far.filter(|_| e.enemy != self.soul && self.foe_db[&e.enemy].flies).map_or(0.0, |f| f.rise)
+    }
+    /// Seconds of the rise that are left.
+    fn rising(&self, n: Id) -> f64 {
+        let rises = self.rises(n);
+        if rises == 0.0 { 0.0 } else { (self.foe(n).loc.2 + rises - self.nowf).max(0.0) }
+    }
+    /// aerial: the first attack of a harpy begins.
+    fn start_flight(&mut self, n: Id, uid: u32) {
+        let c = self.c;
+        let Some(air) = &c.common.aim.aerial else { return };
+        if n != 0 && self.foe_db[&self.foe(n).enemy].flies && self.foe(n).flight.is_none() {
+            self.foe_mut(n).flight = Some(self.nowf);
+            self.at(self.now.add(air.parts[3]), P_AUTO, E::LandFlight(n, uid, 0));
+        }
+    }
+    /// Seconds since its first attack within a round, None before.
+    fn flight(&self, n: Id, air: &Air) -> Option<f64> {
+        self.foe(n).flight.map(|t| (self.nowf - t + 1e-9) % (air.fly + 2.0 * air.sink + air.ground))
+    }
+    /// Seconds until a harpy may attack again, 0 while it flies.
+    fn resting(&self, n: Id) -> f64 {
+        let Some(air) = &self.c.common.aim.aerial else { return 0.0 };
+        match self.flight(n, air) {
+            Some(spent) if spent >= air.fly => air.fly + 2.0 * air.sink + air.ground - spent,
+            _ => 0.0,
+        }
+    }
+    /// Only actions with _isAerialHit reach it now.
+    fn in_the_air(&self, n: Id) -> bool {
+        let Some(air) = &self.c.common.aim.aerial else { return false };
+        if n <= 0 || !self.foe_db[&self.foe(n).enemy].flies || self.numb(n) {
+            return false;
+        }
+        match self.flight(n, air) {
+            None => self.rises(n) == 0.0 || self.nowf - self.foe(n).loc.2 >= air.rise_low,
+            Some(spent) => !(air.fly + air.high <= spent && spent <= air.fly + 2.0 * air.sink + air.ground - air.high),
+        }
+    }
+    /// 0 it sinks, 1 it rests and comes nearer, 2 it rises, 3 it flies again.
+    fn land_flight(&mut self, n: Id, uid: u32, part: usize) {
+        if self.foes.get(n as usize).is_none_or(|e| e.as_ref().is_none_or(|e| e.uid != uid)) {
+            return;
+        }
+        let c = self.c;
+        let (x, z) = self.point(n);
+        let now = self.nowf;
+        self.foe_mut(n).stroll = Some([x, z, now, x, 1.0]);
+        let speed = self.foe_db[&self.foe(n).enemy].speed;
+        let front = if self.walk().is_some() {
+            let mut best: Option<f64> = None;
+            for i in 0..c.field {
+                if self.present(i) {
+                    let a = self.standing_at(i).0;
+                    best = Some(best.map_or(a, |b| b.max(a)));
+                }
+            }
+            best
+        } else {
+            Some(self.pose().0 - 6.0)
+        };
+        if let (1, Some(front), false) = (part, front, self.hold_adds) {
+            if x > front + 4.0 {
+                self.foe_mut(n).stroll = Some([x, z, now, front + 3.0, 0.7 * speed]);
+            }
+        }
+        if part == 3 {
+            if self.walk().is_some() {
+                let e = self.foe_mut(n);
+                (e.stroll, e.aim) = (None, Some([x, z, now, x, z, speed]));
+                self.aim_one(n, uid);
+            } else {
+                let front = self.pose().0 - 5.5 + self.foe(n).body.b[2] / 2.0;
+                let goal = match self.far_shot(n) {
+                    Some(shot) if !self.hold_adds => self.shot_goal(shot, x, front),
+                    _ => x,
+                };
+                self.foe_mut(n).stroll = Some([x, z, now, goal, speed]);
+            }
+        }
+        let parts = c.common.aim.aerial.as_ref().expect("aerial").parts;
+        self.at(self.now.add(parts[part]), P_AUTO, E::LandFlight(n, uid, (part + 1) % 4));
+    }
+    /// Whether an action of member i (0 normal, 1 enhanced, 2 skill, 3 chain) reaches enemy n.
+    fn reaches_up(&self, i: usize, action: usize, n: Id) -> bool {
+        self.c.common.aim.aerial.as_ref().is_none_or(|a| a.act[i][action]) || !self.in_the_air(n)
+    }
+    /// spatial.reachable: what member i can choose of ids.
+    fn reachable(&self, ids: Ids, i: usize, action: usize) -> Ids {
+        self.grounded(ids, |a| a.act[i][action])
+    }
+    /// The same for a skill or chain with a search of its own.
+    fn searched(&self, ids: Ids, i: usize, action: usize) -> Ids {
+        self.grounded(ids, |a| a.search[i][action])
+    }
+    fn grounded(&self, ids: Ids, all: impl Fn(&Air) -> bool) -> Ids {
+        let Some(air) = self.c.common.aim.aerial.as_ref().filter(|a| self.pat.is_some() && !all(a)) else { return ids };
+        ids.keep(|n| member(n).map_or_else(|| !self.in_the_air(n), |i| !air.flies[i]))
+    }
+    /// spatial.struck_by: a hit check asks the action that the member is in at that moment, none = it reaches everybody.
+    fn struck_by(&self, ids: Ids, i: usize) -> Ids {
+        let doing = if self.local.is_some() {
+            self.m[i].chain_until.filter(|&t| self.anim.le(t)).map(|_| 3)
+        } else {
+            self.m[i].doing.filter(|a| self.now.le(a.1)).map(|a| usize::from(a.0))
+        };
+        doing.map_or(ids, |k| self.grounded(ids, |a| a.act[i][k]))
+    }
+    /// skill_runtime.nobody: the skill of i finds nobody that it can choose, so it does not start.
+    fn nobody(&mut self, i: usize) -> bool {
+        let c = self.c;
+        let (skill, aim) = (c.prof[i].skill[0].as_ref().unwrap(), &c.common.aim);
+        if skill.wants && !(aim.search_all && skill.search.is_some()) {
+            if !aim.newborn {
+                return false;
+            }
+            let ids = self.candidates();
+            return self.searched(ids, i, 2).is_empty();
+        }
+        let Some(op) = &skill.search else { return false };
+        let on = match op.tgt.side {
+            1 => aim.search_all,
+            2 => aim.aerial.is_some(),
+            _ => false,
+        };
+        on && self.choose_targets(&Cast { mode: 20, ..Cast::plain(i) }, op, &Ev::Text("()")).is_empty()
+    }
+    /// The normal attack of minion n can choose and hit member i.
+    fn can_strike(&self, n: Id, i: usize) -> bool {
+        self.c.common.aim.aerial.as_ref().is_none_or(|a| !a.flies[i]) || self.foe_db[&self.foe(n).enemy].strikes
+    }
+    /// No attack of the boss of 연옥 reaches a flying member.
+    fn boss_reaches(&self, i: usize) -> bool {
+        self.kind != PURGATORY || self.c.common.aim.aerial.as_ref().is_none_or(|a| !a.flies[i])
+    }
+    fn stays(&self, n: Id) -> bool {
+        self.c.common.aim.far.is_some() && self.foe_db[&self.foe(n).enemy].stays
+    }
+    /// When it asks again: as soon as it is inside. None = it is.
+    fn wait_outside(&mut self, n: Id) -> Option<Dec> {
+        let into = self.outside(n, None);
+        if into == 0.0 {
+            return None;
+        }
+        if self.foe(n).stroll.is_some() {
+            let (x, z) = self.point(n);
+            if self.outside(n, Some(x)) != 0.0 {
+                // The edge has moved past the place where it stands.
+                let speed = self.c.common.aim.far.expect("far_adds").into;
+                self.foe_mut(n).stroll = Some([x, z, self.nowf, self.edge(), speed]);
+            }
+        }
+        Some(self.now.add(Self::thousandths(into + 0.0011)))
     }
     fn face(&mut self, n: Id) -> (f64, f64) {
         let (x, z) = self.point(n);
@@ -2304,8 +3154,188 @@ impl<'c> Sim<'c> {
         let b = &self.foe(n).body.b;
         (b[0], b[1])
     }
-    /// Pattern: near the boss face. Generic stage: everything alive.
+    /// What an action can choose. Generic stage: everything alive.
     fn candidates(&mut self) -> Ids {
+        let ids = self.near();
+        self.grown(ids)
+    }
+    /// Without the minions that have not begun an action of their own.
+    fn grown(&self, ids: Ids) -> Ids {
+        if self.c.common.aim.newborn { ids.keep(|n| !self.foe(n).fresh) } else { ids }
+    }
+    /// What one hit check can find: the two newest of the new minions are left out.
+    fn hittable(&self, ids: Ids) -> Ids {
+        if !self.c.common.aim.last_two || self.pat.is_none() {
+            return ids;
+        }
+        let mut new = self.adds.iter().rev().map(|a| a.0).filter(|&n| self.foe(n).fresh);
+        let out = [new.next(), new.next()];
+        ids.keep(|n| !out.contains(&Some(n)))
+    }
+    /// The enemies that a hit check of a clip looks through before its box.
+    fn in_reach_of_hits(&mut self) -> Ids {
+        let aim = &self.c.common.aim;
+        let ids = if aim.near_once && self.pat.is_some() { self.live } else { self.near() };
+        self.hittable(ids)
+    }
+    /// A minion begins its first own action: from now on it can be chosen.
+    fn first_deed(&mut self, n: Id) {
+        self.foe_mut(n).fresh = false;
+    }
+    /// A minion without an attack heals: as soon as somebody on its side near it is hurt. It walks to the one farther away.
+    /// The boss counts even where nobody can hit it.
+    fn first_heal(&mut self, n: Id, uid: u32, walked: f64) {
+        if self.foes.get(n as usize).is_none_or(|e| e.as_ref().is_none_or(|e| e.uid != uid)) {
+            return;
+        }
+        if let Some(t) = self.wait_outside(n) {
+            return self.at(t, P_AUTO, E::FirstHeal(n, uid, 0.0));
+        }
+        let x = self.point(n).0;
+        let ids: Vec<Id> = self.adds.iter().map(|a| a.0).chain([0]).filter(|&j| j != n && self.foe(j).hp < self.foe(j).hp_max).collect();
+        let gaps: Vec<f64> = ids.iter().map(|&j| (self.point(j).0 - x).abs() - self.foe(j).body.b[2] / 2.0).collect();
+        let enemy = self.foe(n).enemy;
+        if !self.raiders.get(&enemy).is_some_and(|r| r.heals) || gaps.iter().any(|&g| g <= self.c.common.aim.heal_reach + walked) {
+            self.first_deed(n);
+        } else {
+            let far = if gaps.is_empty() { 0.0 } else { walked + self.foe_db[&enemy].speed * 0.5 };
+            self.at(self.now.add(Dec::new(5, -1)), P_AUTO, E::FirstHeal(n, uid, far));
+        }
+    }
+    /// The one of its side with the lowest share of HP. begins: a heal begins.
+    fn most_hurt(&self, begins: Option<Id>) -> Option<Id> {
+        let near = self.c.common.aim.near_once;
+        let mut best: Option<(f64, Id)> = None;
+        for j in std::iter::once(0).chain(self.adds.iter().map(|a| a.0)) {
+            let e = self.foe(j);
+            let share = e.hp / e.hp_max;
+            // Where the heal begins a boss that is away counts. Nothing lands on it.
+            if e.hp >= e.hp_max || !(j == 0 && begins.is_some() || self.live.contains(&j) && e.flags & 1 == 0) {
+                continue;
+            }
+            if begins.is_some_and(|n| near && j != 0 && j != n && !e.entered) {
+                continue;
+            }
+            if best.is_none_or(|b| share < b.0) {
+                best = Some((share, j));
+            }
+        }
+        best.map(|b| b.1)
+    }
+    /// Metres that healer n has to walk before it can begin, None when nobody is hurt. It is always in range of itself.
+    /// incoming.heal_look: the lowest one, whether the heal can begin, metres to walk (+ to the right).
+    fn heal_look(&mut self, n: Id) -> (Option<Id>, bool, f64) {
+        let Some(j) = self.most_hurt(Some(n)).filter(|&j| j != n) else { return (self.most_hurt(Some(n)), false, 0.0) };
+        let (double, part) = self.c.common.aim.add_heal.expect("add_heal");
+        let [_, _, _, low, high] = self.foe(n).body.attack;
+        let free = part * (high - low);
+        let (low, high) = (double * low + free, double * high - free);
+        let (x, width) = (self.point(n).0, self.foe(j).body.b[2]);
+        let gap = x - self.point(j).0 - width / 2.0;
+        let begins = low - width - 1e-6 <= gap && gap <= high + 1e-6;
+        let need = if self.hold_adds {
+            0.0
+        } else if gap > high + 1e-6 {
+            high - gap
+        } else if gap < low - 1e-6 {
+            (low - gap).min((self.edge() - x).max(0.0))
+        } else {
+            0.0
+        };
+        (Some(j), begins, need)
+    }
+    /// add_heal: the normal attack of a healing minion begins.
+    fn add_mend(&mut self, n: Id, uid: u32, ready: Dec) {
+        let Some(row) = self.attacker(n, uid) else { return };
+        if let Some(jam) = self.jam() {
+            if self.numb(n) {
+                return self.hold_still(n, uid, Some(ready));
+            }
+            if self.foe(n).active(5, self.now) && !self.foe(n).active(6, self.now) && self.outside(n, None) == 0.0 && ready.le(self.now) && self.heal_look(n).1 && self.charmed(n, jam.charm) {
+                return self.at(self.now.add(row.interval), P_AUTO, E::Mend(n, uid, ready));
+            }
+        }
+        if let Some(t) = self.wait_outside(n) {
+            return self.at(t, P_AUTO, E::Mend(n, uid, ready));
+        }
+        let going = self.foe(n).stroll.is_some_and(|s| s[0] != s[3]);
+        let rest = self.foe(n).rest;
+        if rest.gt(self.now) && !going {
+            return self.at(rest, P_AUTO, E::Mend(n, uid, ready));
+        }
+        let (j, begins, need) = self.heal_look(n);
+        let (x, z) = self.point(n);
+        let now = self.nowf;
+        if begins && ready.le(self.now) {
+            self.foe_mut(n).stroll = Some([x, z, now, x, 1.0]);
+            self.first_deed(n);
+            let (land, length) = row.mend.expect("a healing minion");
+            let serial = self.foe(n).acts;
+            self.foe_mut(n).acts += 1;
+            self.at(self.now.add(land), P_AUTO, E::MendLand(n, uid, serial));
+            let end = self.now.add(length);
+            let wait = self.next_wait(n, row, serial);
+            let wait = self.frozen_wait(n, wait, length);
+            return self.at(end, P_AUTO, E::Mend(n, uid, end.add(wait)));
+        }
+        let look = Dec::new(1, -1); // the shortest time to the next look
+        if need.abs() > 1e-6 {
+            // It looks again every half second while it walks, on arrival, and when the pause is over.
+            let speed = self.foe_db[&self.foe(n).enemy].speed;
+            let goal = if need > 0.0 { (x + need + 0.001).min(x.max(self.edge())) } else { x + need - 0.001 };
+            self.foe_mut(n).stroll = Some([x, z, now, goal, speed]);
+            let mut wait = Dec::new(5, -1).min(look.max(Self::thousandths(need.abs() / speed + 0.001)));
+            if begins {
+                wait = wait.min(ready.sub(self.now));
+            }
+            return self.at(self.now.add(wait), P_AUTO, E::Mend(n, uid, ready));
+        }
+        self.foe_mut(n).stroll = Some([x, z, now, x, 1.0]);
+        if j == Some(n) {
+            return self.at(self.now.add(look), P_AUTO, E::Mend(n, uid, ready));
+        }
+        let text = format!("({}, {})", self.key(n), self.foe(n).rests);
+        let u = self.priority("'add'", "'heal_rest'", &Ev::Text(&text), 0, "select");
+        let until = self.now.add(Self::thousandths(1.1 * (0.8 + 0.4 * u)));
+        let e = self.foe_mut(n);
+        (e.rest, e.rests) = (until, e.rests + 1);
+        self.at(until, P_AUTO, E::Mend(n, uid, ready));
+    }
+    fn mend_land(&mut self, n: Id, uid: u32, serial: i64) {
+        let Some(row) = self.attacker(n, uid) else { return };
+        if self.jam().is_some() && self.numb(n) {
+            return;
+        }
+        let Some(j) = self.most_hurt(None).filter(|&j| self.foe(j).total(ix(64), self.now) == 0) else { return };
+        let text = format!("('add', {}, {serial}, 'heal')", self.key(n));
+        let ev = Ev::Text(&text);
+        let (mut force, crit, crit_damage, _) = self.add_nums(n, row);
+        if self.tab.is_none() {
+            force = row.attack; // the ATK of the card is made for those that strike
+        }
+        let e = self.foe(n);
+        let give = (1000 + e.total(ix(112), self.now) - e.total(ix(113), self.now)).max(0) as f64 / 1000.0;
+        let up = self.enemy_up(n) - if self.c.common.foes.weaken { 0 } else { e.total(ix(11), self.now) } + e.total(ix(110), self.now) - e.total(ix(111), self.now);
+        let crit = if self.priority("'add'", "'heal_crit'", &ev, 0, "select") * 1000.0 < crit as f64 { crit_damage as f64 / 1000.0 } else { 1.0 };
+        let base = fdiv(force * (1000 + up).max(0), 1000).max(1) as f64;
+        let value = (base * 0.4 * crit * give * (0.95 + 0.1 * self.priority("'add'", "'heal'", &ev, 0, "select"))).floor();
+        let e = self.foe_mut(j);
+        let old = e.hp;
+        e.hp = e.hp_max.min(e.hp + value);
+        let gain = e.hp - old;
+        if j == 0 && self.tab.is_some() {
+            self.t.dealt -= gain as i64;
+        }
+        note!(self, "add_heal", "{j}|{value}");
+    }
+    /// Charm: half of its actions do not happen.
+    fn charmed(&mut self, n: Id, p: i64) -> bool {
+        let (key, k) = (self.key(n), self.foe(n).jams);
+        self.foe_mut(n).jams += 1;
+        self.chance("'add'", "'jam'", &key, &Ev::Text(&k.to_string()), "jam", 0, p)
+    }
+    /// Pattern: near the boss face.
+    fn near(&mut self) -> Ids {
         if self.pat.is_none() || self.adds.is_empty() {
             return self.live;
         }
@@ -2313,8 +3343,11 @@ impl<'c> Sim<'c> {
         if self.cand_at != stamp {
             let (x, z) = self.face(0);
             let live = self.live;
+            let once = self.c.common.aim.near_once;
             self.cand = live.keep(|n| {
-                n == 0 || {
+                n == 0 || if once {
+                    self.foe(n).entered
+                } else {
                     let p = self.point(n);
                     hypot(p.0 - x, p.1 - z) <= 10.0
                 }
@@ -2323,9 +3356,25 @@ impl<'c> Sim<'c> {
         }
         self.cand
     }
+    /// near_once: once inside the 10 m, always a target. The game asks in every frame, this looks again after the time of the way.
+    fn near_look(&mut self, n: Id, uid: u32) {
+        if self.foes.get(n as usize).is_none_or(|e| e.as_ref().is_none_or(|e| e.uid != uid)) {
+            return;
+        }
+        let (x, z) = self.face(0);
+        let p = self.point(n);
+        let far = hypot(p.0 - x, p.1 - z) - 10.0;
+        if far <= 0.0 {
+            self.foe_mut(n).entered = true;
+            self.cand_at.0 = NEVER;
+        } else {
+            let wait = Self::thousandths((far / self.c.common.aim.near_speed).max(0.1));
+            self.at(self.now.add(wait), P_NEAR, E::Near(n, uid));
+        }
+    }
     fn lane(&self, i: usize) -> f64 {
         if i < self.c.field {
-            self.c.ctx.set[i].1
+            self.c.ctx.set[i].1 * self.c.common.side
         } else {
             0.0
         }
@@ -2337,19 +3386,39 @@ impl<'c> Sim<'c> {
         let z = self.lane(i);
         let moving = self.pose().2;
         let push = |j: Id| if j == 0 && moving { 500.0 } else { 0.0 };
+        let aim = &self.c.common.aim;
+        let place = if order == Order::Hate && (aim.hate.is_some() || aim.sniper || aim.flyer.is_some()) { self.spot(i) } else { None };
+        let sniper = place.is_some() && aim.sniper && self.v(i, ix(603)) > 0;
+        let flies = place.is_some() && aim.flyer.as_ref().is_some_and(|f| f[i]);
         let base = if order == Order::Distance { self.face(0).0 - 1.5 } else { 0.0 };
         ids.by(
             |n| {
                 let (x, y) = self.point(n);
-                let hate = 5.0 * x + 7.5 * (y - z).abs() - push(n);
                 let e = self.foe(n);
+                // HateComponent.CalculateHate: what struck it stays in its mind. Both parts are whole numbers.
+                let hate = match place {
+                    Some((a, b)) => {
+                        let (dx, dz) = ((x - a).abs(), (y - b).abs());
+                        let mut far = (5.0 * dx + 7.5 * dz).trunc();
+                        if sniper {
+                            far = -(7.5 * dx + 5.0 * dz).trunc();
+                        } else if flies {
+                            far = -far;
+                        }
+                        if flies && n != 0 && self.foe_db[&e.enemy].flies {
+                            far -= (15.0 * dx + 10.0 * dz).trunc(); // AerialTargetDistanceHateEffect
+                        }
+                        far - (self.grudge(i, e.uid).floor() + push(n))
+                    }
+                    None => 5.0 * x + 7.5 * (y - z).abs() - push(n),
+                };
                 let (hp, max) = (e.hp, e.hp_max);
                 match order {
                     Order::HighHp => (-hp, hate),
                     Order::LowHp => (hp, hate),
                     Order::HighRatio => (-hp / max, hate),
                     Order::LowRatio => (hp / max, hate),
-                    Order::Attack => (-self.c.ctx.foes[&e.enemy].attack, hate),
+                    Order::Attack => (-self.foe_db[&e.enemy].attack, hate),
                     Order::Distance => (hypot(x - base, y - z), 0.0),
                     Order::Far => (-x, 0.0),
                     Order::Near => (x, 0.0),
@@ -2414,9 +3483,14 @@ impl<'c> Sim<'c> {
         }
     }
     /// 'S', 'N' or None
+    /// peek: the next attack is an enhanced one if its price can be paid.
+    fn cursor_special(&self, i: usize) -> bool {
+        let b = &self.c.prof[i].plan.branches[self.m[i].cur.active];
+        b.steps.get(self.m[i].cur.count as usize - 1).is_some_and(|s| *s != b'N')
+    }
     fn cursor_take(&mut self, i: usize) -> Option<bool> {
         let b = &self.c.prof[i].plan.branches[self.m[i].cur.active];
-        if b.steps.get(self.m[i].cur.count as usize - 1).is_none_or(|s| *s == b'N') {
+        if !self.cursor_special(i) {
             return Some(false);
         }
         if b.cost != 0 {
@@ -2484,13 +3558,93 @@ impl<'c> Sim<'c> {
     // ---- enemy attacks (boss_buffs.BossScript, incoming.Incoming) ------------------------------
     // Three layers: when (`step`, `normals`, `act`, `add_*`), whom (`group`), what it does (`boss_hit`, `enemy_hit`, `hurt`).
 
+    // ---- jam.py ---------------------------------------------------------------------------------
+
+    fn jam(&self) -> Option<&'c Jam> {
+        self.tab.and_then(|t| t.jam.as_ref())
+    }
+    /// Petrified or paralysed.
+    fn numb(&self, n: Id) -> bool {
+        let e = self.foe(n);
+        e.active(3, self.now) || e.active(4, self.now)
+    }
+    /// Level of 천사 now: 2 lower while it is charmed. `faith` is what the last check counted.
+    fn level_of_faith(&self) -> usize {
+        if self.kind == ANGEL && self.jam().is_some() && self.foe(0).active(5, self.now) {
+            self.faith.saturating_sub(2)
+        } else {
+            self.faith
+        }
+    }
+    /// Asked once, when a skill of the boss starts. It does not happen if this is true.
+    fn jammed(&mut self, a: usize) -> bool {
+        let (Some(jam), Some(raid)) = (self.jam(), self.raid) else { return false };
+        let act = &raid.acts[a];
+        let (charmed, lost) = (self.foe(0).active(5, self.now), self.foe(0).active(6, self.now));
+        if !(charmed || lost) || !jam.skills.contains(&act.name) {
+            return false;
+        }
+        let k = match self.t.jams.iter_mut().find(|x| x.0 == a) {
+            Some(x) => {
+                x.1 += 1;
+                x.1
+            }
+            None => {
+                self.t.jams.push((a, 0));
+                0
+            }
+        };
+        if !lost {
+            let u = self.priority(raid.name_r.as_str(), "'enemy_jam'", &Ev::Text(&format!("({}, {k})", act.name_r)), 0, "select");
+            if u * 1000.0 >= jam.charm as f64 {
+                return false;
+            }
+        }
+        note!(self, "jam", "{}", act.name);
+        true
+    }
+    /// What the fixed times of sp46 have later comes earlier by the length of a skill that did not happen.
+    fn skip(&mut self, length: Dec) {
+        let (start, phase) = (self.boss_now(), self.phase);
+        let soon = start.add(Dec::new(5, -2));
+        let due = self.q.iter().filter(|it| matches!(self.slab[it.k as usize], Some(E::Phase(ph, P::AngelLoop)) if ph == phase));
+        let due: Vec<u32> = due.filter(|it| self.boss_at(it.t).le(soon)).map(|it| it.k).collect();
+        for k in due {
+            // it has to set its next round first
+            self.q.retain(|it| it.k != k);
+            if let E::Phase(_, p) = self.take(k) {
+                self.pattern_call(p);
+            }
+        }
+        let mine = |e: &E| matches!(e, E::Phase(ph, P::Summon(..) | P::Hide(_) | P::Appeal(_) | P::FaithCheck | P::Burn | P::AngelLoop) if *ph == phase);
+        self.move_events(mine, |s, _, t| {
+            let at = s.boss_at(t);
+            if at.gt(soon) { s.battle_at(start.max(at.sub(length))) } else { t }
+        });
+    }
+
     /// run_script: one row of the boss's action list. The phase token drops it when the phase changes.
     fn step(&mut self, mut looped: bool, mut n: usize) {
         let s = &self.raid.expect("raid").scripts[self.phase as usize - 1];
-        if n == if looped { s.1.len() } else { s.0.len() } {
-            (looped, n) = (true, 0);
+        let step = loop {
+            if n == if looped { s.1.len() } else { s.0.len() } {
+                (looped, n) = (true, 0);
+            }
+            let step = if looped { s.1[n] } else { s.0[n] };
+            match step {
+                Step::Skill(a, t) if self.jammed(a) => self.skip(t),
+                _ => break step,
+            }
+            n += 1;
+        };
+        if self.tab.is_some() {
+            match step {
+                Step::Wait(t) | Step::Pause(t) => self.set_pace(true, t),
+                Step::Skill(_, t) => self.set_pace(false, t),
+                Step::Hide => self.set_pace(false, Dec::ZERO),
+            }
         }
-        let span = match if looped { s.1[n] } else { s.0[n] } {
+        let span = match step {
             Step::Hide => return, // resume_boss goes on
             Step::Skill(a, span) => {
                 self.act(a, self.now);
@@ -2506,8 +3660,25 @@ impl<'c> Sim<'c> {
     }
     /// The normal timer only runs while the boss waits and restarts when the motion ends.
     fn normals(&mut self, span: Dec) {
+        if !self.member_hits {
+            return;
+        }
+        let Some(tab) = self.tab else { return self.normals_every(span, self.raid.expect("raid").interval[self.phase as usize - 1]) };
+        let level = self.level(tab);
+        let every = if self.kind == GIA && tab.satiety_interval != 0 {
+            let x = level.every * (1000 - tab.satiety_interval * self.satiety_now()).max(0) as f64 / 1000.0;
+            Dec::parse(&format!("{x:?}")).expect("interval")
+        } else {
+            level.every_text
+        };
+        // The end of the last motion is kept in boss time, the loop counts from now.
+        let shift = self.boss_now().sub(self.now);
+        self.normal_end = self.normal_end.sub(shift);
+        self.normals_every(span, every);
+        self.normal_end = self.normal_end.add(shift);
+    }
+    fn normals_every(&mut self, span: Dec, every: Dec) {
         let raid = self.raid.expect("raid");
-        let every = raid.interval[self.phase as usize - 1];
         let (mut cur, end) = (self.now, self.now.add(span));
         loop {
             if self.normal_end.gt(cur) {
@@ -2527,12 +3698,18 @@ impl<'c> Sim<'c> {
         }
     }
     fn act(&mut self, a: usize, start: Dec) {
-        let serial = self.acts[a];
-        self.acts[a] += 1;
-        for (n, h) in self.raid.expect("raid").acts[a].hits.iter().enumerate() {
-            if h.aim != Aim::Counted {
-                self.later(start.add(h.t).sub(self.now), P::Blow(a, serial, n));
+        let act = &self.raid.expect("raid").acts[a];
+        if act.known {
+            let serial = self.acts[a];
+            self.acts[a] += 1;
+            for (n, h) in act.hits.iter().enumerate() {
+                if h.aim != Aim::Counted && (self.member_hits || matches!(h.aim, Aim::Ice | Aim::Own) || h.satiety != 0) {
+                    self.later(start.add(h.t).sub(self.now), P::Blow(a, serial, n));
+                }
             }
+        }
+        if let (Some(tab), Some(part)) = (self.tab, act.part) {
+            self.act_part(tab, part, start.sub(self.now));
         }
     }
     fn blow(&mut self, a: usize, serial: i64, n: usize) {
@@ -2540,11 +3717,26 @@ impl<'c> Sim<'c> {
         let h = &act.hits[n];
         let open = format!("('enemy', {}, {serial}, {n}", act.name_r);
         match h.aim {
-            Aim::Ice => self.ice += h.n,
-            Aim::Own | Aim::State => {}
+            Aim::Ice => {
+                self.ice += match self.tab {
+                    Some(tab) if self.kind == ICE && n == 0 && act.name == "Skill001A" => tab.breath_ice,
+                    _ => h.n,
+                }
+            }
+            Aim::Own => {
+                let live = self.tab.filter(|_| self.kind == COMET).map(|_| self.live.iter().map(|&n| (n, self.foe(n).uid)).collect());
+                self.shells.push((self.now.addi(30), live));
+            }
+            _ if !self.member_hits => {}
+            Aim::Blizzard => self.blizzard |= self.c.buffs,
+            Aim::Martyr if self.c.buffs => self.martyr(&open),
+            Aim::Martyr => {}
             Aim::Heal if self.measure => {}
             Aim::Heal => self.heal_side(h),
             _ => self.boss_hit(act, h, (a as i64, serial), &format!("('enemy', {}, {serial})", act.name_r), &open, n),
+        }
+        if h.satiety != 0 && self.c.buffs {
+            self.feed(h.satiety);
         }
     }
 
@@ -2553,10 +3745,10 @@ impl<'c> Sim<'c> {
     fn group(&mut self, h: &Blow, whole: &str, open: &str, n: usize) -> Vec<(usize, Option<usize>)> {
         let c = self.c;
         let modes = c.incoming.expect("enemy ATK")[3];
-        let ids: Vec<usize> = (0..c.field).filter(|&i| self.present(i)).collect();
+        let ids: Vec<usize> = (0..c.field).filter(|&i| self.present(i) && self.boss_reaches(i)).collect();
         let name = self.raid.expect("raid").name_r.as_str();
         let resonance = if h.res { (self.resonance / 10).min(5) } else { 0 };
-        let faith = if h.faith.is_some() { self.faith as i64 } else { 0 };
+        let faith = if h.faith.is_some() { self.level_of_faith() as i64 } else { 0 };
         let count = (h.n + resonance + faith) as usize;
         let picked = match h.aim {
             Aim::All => ids.clone(),
@@ -2578,7 +3770,8 @@ impl<'c> Sim<'c> {
             }
             Aim::HpHigh => {
                 let mut v = ids.clone();
-                v.sort_by(|a, b| self.m[*b].hp.cmp(self.m[*a].hp).then_with(|| self.nearer(*a, *b)));
+                let seat = c.common.by_seat;
+                v.sort_by(|a, b| self.m[*b].hp.cmp(self.m[*a].hp).then_with(|| if seat { a.cmp(b) } else { self.nearer(*a, *b) }));
                 // One projectile each, its landing box has no target limit.
                 let mut out = vec![];
                 for (k, &x) in v.iter().take(count).enumerate() {
@@ -2600,10 +3793,11 @@ impl<'c> Sim<'c> {
             Aim::GospelMin => {
                 let mut v = vec![];
                 for &i in &ids {
-                    v.push((self.priority(name, "'enemy_target'", &Ev::Text(whole), c.ids[i], "select"), i));
+                    let draw = self.priority(name, "'enemy_target'", &Ev::Text(whole), c.ids[i], "select");
+                    v.push((self.m[i].raid.gospel, draw, i));
                 }
-                v.sort_by(|a, b| fcmp(&a.0, &b.0));
-                let first = v.first().map(|x| x.1);
+                v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| fcmp(&a.1, &b.1)));
+                let first = v.first().map(|x| x.2);
                 if n == 0 {
                     self.marked = Some(first);
                 }
@@ -2639,22 +3833,53 @@ impl<'c> Sim<'c> {
         // Depth where the members stand, lane of the starting formation.
         let (set, stand) = (&self.c.ctx.set, &self.c.stand);
         let half = h.splash.expect("landing box") + MEMBER_HALF;
-        (stand[i] - stand[x]).abs() <= half && (set[i].1 - set[x].1).abs() <= half
+        (stand[i] - stand[x]).abs() <= half && (set[i].1 - set[x].1).abs() * self.c.common.side <= half
     }
 
     fn boss_hit(&mut self, act: &'c Act, h: &'c Blow, using: (i64, i64), whole: &str, open: &str, n: usize) {
-        let raid = self.raid.expect("raid");
-        let attack = self.c.incoming.expect("enemy ATK")[usize::from(self.phase > 1)];
+        let (attack, crit, crit_damage) = self.boss_force();
         for (i, shot) in self.group(h, whole, open, n) {
             let text = shot.map_or_else(|| format!("{open})"), |k| format!("{open}, {k})"));
-            let rate = h.rate + h.ice * self.ice + h.faith.unwrap_or(0) * self.faith as i64;
-            if !self.enemy_hit(i, attack, rate, !act.normal, &act.name, using, whole, &Ev::Text(&text), raid.crit, raid.crit_damage, true) {
+            let hungry = if self.c.buffs { h.hungry * self.m[i].raid.hunger } else { 0 };
+            let rate = h.rate + h.ice * self.ice + hungry + h.faith.unwrap_or(0) * self.level_of_faith() as i64;
+            if !self.enemy_hit(i, attack, rate, !act.normal, &act.name, using, whole, &Ev::Text(&text), crit, crit_damage, true) {
                 continue;
             }
             if self.kind == COMET && act.normal && !self.measure {
                 self.resonate(1);
             }
+            if !self.c.buffs {
+                continue;
+            }
+            if h.hunger != 0 {
+                self.starve(i, h.hunger);
+            }
+            if h.gospel != 0 {
+                let lv = &mut self.m[i].raid.gospel;
+                *lv = (*lv + h.gospel).min(5);
+            }
+            if let Some((chance, seconds)) = h.burn {
+                self.ignite(i, chance, seconds, &Ev::Text(&format!("{open})")));
+            }
         }
+    }
+    /// ATK, crit chance and crit damage of the body now, per mille.
+    fn boss_force(&self) -> (i64, i64, i64) {
+        let up = self.enemy_up(0);
+        if let Some(tab) = self.tab {
+            // No random crit: the extra chance of satiety and absorption is paid as its mean.
+            let n = self.t.absorbed;
+            let extra = if self.kind == GIA { tab.satiety_crit * self.satiety_now() } else { 0 } + tab.absorb_crit * n;
+            let crit_damage = tab.crit_damage + tab.absorb_crit_damage * n;
+            let attack = fdiv(self.level(tab).attack * (1000 + up), 1000);
+            let mean = 1.0 + extra.min(1000) as f64 / 1000.0 * (crit_damage as f64 / 1000.0 - 1.0);
+            return ((attack as f64 * mean) as i64, tab.crit, crit_damage);
+        }
+        let raid = self.raid.expect("raid");
+        let attack = fdiv(self.c.incoming.expect("enemy ATK")[usize::from(self.phase > 1)] * (1000 + up), 1000);
+        let fed = if self.c.buffs && self.kind == GIA { 70 * self.satiety_now() } else { 0 };
+        let more = |k: f64| if self.c.buffs { (k * self.reduction) as i64 } else { 0 };
+        (attack, raid.crit + fed + more(1000.0), raid.crit_damage + more(2000.0))
     }
     /// One hit on one member. True when it connects.
     #[allow(clippy::too_many_arguments)]
@@ -2665,24 +3890,72 @@ impl<'c> Sim<'c> {
         if self.m[i].invincible.gt(self.now) {
             return false; // after the dodge: an invincible member still dodges
         }
+        if self.safe(i, SKILL_SAFE) {
+            let lands = !self.c.common.safe[STATE_SAFE]; // what the hit carries
+            if lands && boss {
+                self.comet_marks(i, name);
+            }
+            return lands;
+        }
         if rate == 0 {
+            if boss {
+                self.comet_marks(i, name);
+            }
             return true;
         }
         let id = self.c.ids[i];
         let src = format!("'{name}'");
         let st = self.stats(i);
-        let (up, down) = if skill { (ix(55), ix(56)) } else { (ix(53), ix(54)) };
-        let mut taken = 1000 + self.v(i, ix(51)) - self.v(i, ix(52)) + self.v(i, up) - self.v(i, down);
+        // A skill of a boss asks neither for 53 - 54 nor for 55 - 56.
+        let mut taken = 1000 + self.v(i, ix(51)) - self.v(i, ix(52)) + if skill { 0 } else { self.v(i, ix(53)) - self.v(i, ix(54)) };
+        let who = if boss { Some(0) } else { self.adds.iter().map(|a| a.0).find(|&n| self.foe(n).uid as i64 == -1 - using.0) };
+        taken += who.map_or(0, |n| self.enemy_dealt(n));
         if boss {
-            taken += self.v(i, ix(57)) - self.v(i, ix(58));
+            taken += self.v(i, ix(57)) - self.v(i, ix(58)) + 100 * self.m[i].raid.gospel - if self.peace && self.c.buffs { 500 } else { 0 };
         }
         let mut roll = if self.c.damage_roll { 0.95 + 0.1 * self.priority(src.as_str(), "'incoming'", ev, id, "damage") } else { 1.0 };
-        if self.priority(src.as_str(), "'incoming'", ev, id, "crit") * 1000.0 < crit as f64 {
+        // One roll per use of an attack, for everybody it hits.
+        let dice = if self.c.common.one_crit {
+            self.priority(src.as_str(), "'incoming'", &Ev::Text(whole), 0, "crit")
+        } else {
+            self.priority(src.as_str(), "'incoming'", ev, id, "crit")
+        };
+        if dice * 1000.0 < crit as f64 {
             roll *= crit_damage as f64 / 1000.0;
         }
-        let damage = enemy_damage(attack, st.defence as f64, rate, taken.max(0) as f64 / 1000.0, roll);
+        let defence = st.defence as f64 * if self.m[i].raid.down.gt(self.now) { 0.5 } else { 1.0 };
+        let damage = enemy_damage(attack, defence, rate, taken.max(0) as f64 / 1000.0, roll);
+        if let (Some(tab), GIA, true, "Skill001B") = (self.tab, self.kind, boss, name) {
+            self.beta(tab, i, damage);
+        }
+        if let (Some((minion, normal)), false) = (self.c.common.aim.hate, skill) {
+            let who = if boss { self.foe(0).uid } else { (-1 - using.0) as u32 };
+            let row = (who, self.grudge(i, who) + if boss { normal } else { minion }, self.nowf);
+            match self.m[i].grudge.iter_mut().find(|g| g.0 == who) {
+                Some(g) => *g = row,
+                None => self.m[i].grudge.push(row),
+            }
+        }
         self.hurt(i, damage, name, ev, true);
+        if boss {
+            self.comet_marks(i, name);
+        }
         true
+    }
+    /// What is left of the threat of an enemy that struck member i: one less per second.
+    fn grudge(&self, i: usize, uid: u32) -> f64 {
+        self.m[i].grudge.iter().find(|g| g.0 == uid).map_or(0.0, |g| (g.1 - (self.nowf - g.2)).max(0.0))
+    }
+    /// What two skills of 혜성 leave on a member in the boss tab.
+    fn comet_marks(&mut self, i: usize, name: &str) {
+        if let (Some(tab), COMET, true) = (self.tab, self.kind, self.present(i)) {
+            if let (Some((cut, seconds)), "Meteorshower") = (tab.shower, name) {
+                self.lower_stat(i, ix(21), cut, Some(seconds));
+            }
+            if let (Some((_, seconds)), "Starvoice") = (tab.stars, name) {
+                self.m[i].raid.starred = self.now.add(seconds);
+            }
+        }
     }
     /// One roll and one reward per use of an attack and target, kept for every hit. `whole`: event of the use.
     fn avoids(&mut self, i: usize, name: &str, using: (i64, i64), whole: &str, ev: &Ev) -> bool {
@@ -2692,7 +3965,7 @@ impl<'c> Sim<'c> {
             return known.1 & bit != 0;
         }
         let id = self.c.ids[i];
-        let dodge = self.stats(i).dodge - self.v(i, ix(71));
+        let dodge = if self.m[i].raid.ail & HELPLESS != 0 { 0 } else { self.stats(i).dodge - self.v(i, ix(71)) };
         let out = self.chance(id, "'avoid'", &format!("'{name}'"), &Ev::Text(whole), "avoid", id, (dodge - 1).max(0));
         let row = self.rolled.entry(using).or_default();
         row.0 |= bit;
@@ -2715,7 +3988,7 @@ impl<'c> Sim<'c> {
         }
     }
     fn hurt(&mut self, i: usize, mut damage: i64, name: &str, ev: &Ev, shield: bool) {
-        if damage <= 0 || !self.present(i) {
+        if damage <= 0 || !self.present(i) || self.safe(i, if shield { SKILL_SAFE } else { DOT_SAFE }) {
             return;
         }
         let part = damage as f64 / self.stats(i).hp as f64;
@@ -2774,35 +4047,945 @@ impl<'c> Sim<'c> {
         }
     }
 
+    // ---- boss buffs and states on members (boss_buffs.py, incoming.py), Scenario.db_boss_buffs ---------------
+
+    fn satiety_now(&self) -> i64 {
+        (self.sat - self.now.sub(self.sat_since).floor().div_euclid(5)).max(0)
+    }
+    fn feed(&mut self, n: i64) {
+        let old = self.satiety_now();
+        self.sat_since = if old == 0 { self.now } else { self.sat_since.addi(5 * (self.sat - old)) };
+        self.sat = old + n;
+    }
+    /// Per mille on ATK and DEF that enemy n has from itself.
+    fn own_buffs(&self, n: Id) -> i64 {
+        let e = self.foe(n);
+        let mine = |s: &&(Dec, Option<Vec<(Id, u32)>>)| self.now.lt(s.0) && s.1.as_ref().is_none_or(|v| v.contains(&(n, e.uid)));
+        let mut up = 300 * self.shells.iter().filter(mine).count() as i64;
+        if self.now.lt(e.blessed.0) {
+            up += e.blessed.1;
+        }
+        if n == 0 {
+            up += match self.kind {
+                ICE => 20 * self.ice,
+                GIA => 70 * self.satiety_now(),
+                PURGATORY => 50 * e.fire,
+                COMET => 10 * self.resonance,
+                _ => 0,
+            };
+        }
+        up
+    }
+    /// The same for ATK alone, with the stardust of the boss tab.
+    fn enemy_up(&self, n: Id) -> i64 {
+        let foes = &self.c.common.foes;
+        let mut up = if self.c.buffs { self.own_buffs(n) } else { 0 };
+        if foes.weaken {
+            up = (up - self.foe(n).total(ix(11), self.now)).max(-1000);
+        }
+        up + if foes.star { 0 } else { self.stardust(n) }
+    }
+    fn stardust(&self, n: Id) -> i64 {
+        if n == 0 && self.now.lt(self.t.star_up.0) { self.t.star_up.1 } else { 0 }
+    }
+    /// Per mille on the damage that enemy n deals.
+    fn enemy_dealt(&self, n: Id) -> i64 {
+        let foes = &self.c.common.foes;
+        let down = if foes.weaken { self.foe(n).total(ix(42), self.now) } else { 0 };
+        if foes.star { self.stardust(n) - down } else { -down }
+    }
+    // ---- burn.py and foes.py
+    fn stoned(&self, n: Id) -> bool {
+        self.c.common.foes.stone && self.foe(n).active(3, self.now)
+    }
+    /// Damage has landed on enemy n: a petrification ends with 750 per mille.
+    fn crumble(&mut self, n: Id) {
+        if !self.stoned(n) {
+            return;
+        }
+        let (key, k) = (self.key(n), self.foe(n).crumbles);
+        self.foe_mut(n).crumbles += 1;
+        if self.chance("'foe'", "'stone'", &key, &Ev::Text(&k.to_string()), "release", 0, 750) {
+            let now = self.now;
+            self.foe_mut(n).until[3] = now;
+            ev!(self, "stone_ends", 0, "{key}");
+            let e = self.foe(n);
+            if let Some((token, _)) = e.petrified {
+                let uid = e.uid;
+                self.at(now, P_AUTO, E::Stir(n, uid, token));
+            }
+        }
+    }
+    /// Minion n wants to act while it is petrified or paralysed. ready: of the heal it wants to begin.
+    fn hold_still(&mut self, n: Id, uid: u32, ready: Option<Dec>) {
+        let e = self.foe(n);
+        let wakes = e.until[3].max(e.until[4]);
+        if !self.c.common.foes.stone {
+            return self.at(wakes, P_AUTO, ready.map_or(E::AddAct(n, uid), |t| E::Mend(n, uid, t)));
+        }
+        let e = self.foe_mut(n);
+        let token = e.holds;
+        (e.holds, e.petrified) = (token + 1, Some((token, ready)));
+        self.at(wakes, P_AUTO, E::Stir(n, uid, token));
+    }
+    fn stir(&mut self, n: Id, uid: u32, token: i64) {
+        let Some(e) = self.foes.get_mut(n as usize).and_then(|e| e.as_mut()).filter(|e| e.uid == uid) else { return };
+        match e.petrified {
+            Some((k, ready)) if k == token => {
+                e.petrified = None;
+                match ready {
+                    None => self.add_attack(n, uid),
+                    Some(t) => self.add_mend(n, uid, t),
+                }
+            }
+            _ => {}
+        }
+    }
+    /// A minion that is frozen at the end of its motion rests twice as long.
+    fn frozen_wait(&self, n: Id, wait: Dec, motion: Dec) -> Dec {
+        if self.c.common.foes.frozen && self.foe(n).active(FREEZE, self.now.add(motion)) { Self::thousandths(2.0 * wait.f64()) } else { wait }
+    }
+    /// A burn has just been laid on enemy n.
+    fn scorch(&mut self, n: Id, actor: usize, owner: &str, ev: &Ev) {
+        let Some(body) = self.c.common.burn.as_ref().filter(|_| self.pat.is_some()) else { return };
+        // burn.points: 15 per mille of the maximum, in single precision as the game
+        let value = if n == 0 { body[self.kind as usize] } else { (self.foe(n).hp_max as f32 * 0.015f32).floor() as i64 };
+        let event = format!("({owner}, {})", ev.text(self.c));
+        let e = self.foe_mut(n);
+        e.scorch += 1;
+        let x = Scorch { n, uid: e.uid, token: e.scorch, value, actor, event, k: 1 };
+        self.at(self.now.addi(1), P_END, E::Scorch(Box::new(x)));
+    }
+    fn scorch_tick(&mut self, mut x: Box<Scorch>) {
+        let Some(e) = self.foes.get(x.n as usize).and_then(|e| e.as_ref()) else { return };
+        if e.uid != x.uid || e.scorch != x.token || e.until[1].lt(self.now) {
+            return;
+        }
+        let (n, value, actor, open, k) = (x.n, x.value, x.actor, e.flags & 1 == 0, x.k);
+        let key = self.key(n);
+        let text = format!("('burn_hurt', {}, {key}, {k})", x.event);
+        x.k += 1;
+        self.at(self.now.addi(1), P_END, E::Scorch(x));
+        if value != 0 && open {
+            ev!(self, "burn_hurt", self.c.ids[actor], "{key}|{value}|{k}");
+            self.scorching = true;
+            self.credit_clip(n, value, Some(actor), Some(&Ev::Text(&text)));
+        }
+    }
+    // ---- the statue of 1300021
+    fn statue_start(&mut self, i: usize, s: Rc<Serial<'c>>, shot: i64) {
+        if !self.serves(i, &s) {
+            return;
+        }
+        let c = self.c;
+        let (p, a) = (&c.prof[i], &c.prof[i].plan);
+        let targets = self.cast_targets(i);
+        if targets.is_empty() {
+            return self.at(self.now.add(a.wait), P_CLIP, E::StatueStart(i, s, shot));
+        }
+        let bond = if c.common.aim.servants { c.common.bond.get(i).map_or(0, |b| b.0) } else { 0 };
+        let critical = c.procs && self.crit(i, &s.text, shot, fdiv((p.crit + c.gear[i].1 + bond) * s.spec.ratio, 1000));
+        let started = self.startable(i, 0, &targets);
+        let x = Rc::new(Cast { started, critical, targets: RefCell::new(self.stamp(&targets)), epoch: self.m[i].epoch, stand: s.site, ..Cast::plain(i) });
+        for op in p.normal.iter().filter(|o| matches!(&*o.kind, "검사" | "피해")) {
+            self.at(self.now.add(op.off), P_CLIP, E::StatueClip(s.clone(), x.clone(), op, shot));
+        }
+        self.at(self.now.add(a.duration).add(a.interval.expect("interval")), P_CLIP, E::StatueStart(i, s, shot + 1));
+    }
+    fn statue_clip(&mut self, s: Rc<Serial<'c>>, x: Rc<Cast>, op: &'c Op, shot: i64) {
+        let c = self.c;
+        let i = x.actor;
+        if !self.serves(i, &s) {
+            return;
+        }
+        let text = format!("({0}, ({0}, {shot}), {1})", s.text, op.tag.owner_r);
+        let ev = Ev::Text(&text);
+        x.place.set(x.stand);
+        let mut ids = self.choose_targets(&x, op, &ev);
+        x.place.set(None);
+        let Do::Damage { raw, .. } = &op.what else {
+            if ids.is_empty() {
+                ids = self.choose_targets(&x, op, &ev); // it has walked up to its enemy like a member
+            }
+            *x.hits.borrow_mut() = self.stamp(&ids);
+            return;
+        };
+        let (p, ratio) = (&c.prof[i], s.spec.ratio);
+        let atk = fdiv(self.party[i][0] * ratio, 1000);
+        let mult = if x.critical { fdiv(p.crit_damage * ratio, 1000) as f64 / 1000.0 } else { 1.0 };
+        for &j in ids.iter() {
+            if self.foe(j).flags & 1 != 0 {
+                continue;
+            }
+            let (defense, void) = self.guarded(j);
+            let bucket = 1.0 + void as f64 / 1000.0 - self.cut(j) - self.servant_cut(j);
+            let key = self.key(j);
+            let roll = self.roll(c.ids[i], &op.tag.owner_r, &ev, &key, "damage");
+            let (weak, element) = self.matchup(i, j, 0);
+            let value = damage(atk, defense, raw / 100.0, mult, weak, bucket, roll, element);
+            ev!(self, "servant_hit", c.ids[i], "{key}|{value}");
+            self.credit_clip(j, value, Some(i), Some(&ev));
+        }
+    }
+    /// Loss in proportion to max HP.
+    fn share(&mut self, i: usize, k: usize) -> i64 {
+        fdiv(self.stats(i).hp * self.c.ctx.loss[k], 1000)
+    }
+    fn starve(&mut self, i: usize, n: i64) {
+        // The hit may have taken the member down.
+        if self.tab.is_some() && !self.present(i) {
+            return;
+        }
+        let r = &mut self.m[i].raid;
+        let fresh = r.hunger == 0;
+        r.hunger_token += fresh as i64;
+        r.hunger = (r.hunger + n).min(99);
+        let token = r.hunger_token;
+        if fresh {
+            self.at(self.now.addi(1), P_END, E::Hunger(i, token));
+        }
+    }
+    fn hunger_tick(&mut self, i: usize, token: i64) {
+        let r = &self.m[i].raid;
+        if r.hunger_token != token || r.hunger == 0 || !self.present(i) {
+            return;
+        }
+        let damage = self.share(i, 1) * self.m[i].raid.hunger;
+        let text = if self.tab.is_some() {
+            let r = &mut self.m[i].raid;
+            r.hungers += 1;
+            format!("('enemy', 'hunger', {})", r.hungers - 1)
+        } else {
+            format!("('enemy', 'hunger', {token}, {})", self.now.repr())
+        };
+        self.hurt(i, damage, "飢餓", &Ev::Text(&text), false);
+        self.at(self.now.addi(1), P_END, E::Hunger(i, token));
+    }
+    /// status_effects.Landing.status of a member. True when the ailment takes hold.
+    fn afflict(&mut self, i: usize, k: usize, chance: i64, seconds: Dec, ev: &Ev) -> bool {
+        let until = self.now.add(seconds);
+        if self.m[i].raid.until[k].gt(until) {
+            return false;
+        }
+        let up = match k {
+            1 => [ix(1013), ix(1014)],
+            4 => [ix(1033), ix(1034)],
+            _ => panic!("unsupported: ailment {k} on a member"),
+        };
+        let own = self.tab.map_or(0, |t| t.member_ep) + self.m[i].raid.acc[k];
+        let resist = own + self.v(i, ix(1003)) - self.v(i, ix(1004)) + self.v(i, up[0]) - self.v(i, up[1]);
+        let p = (chance.max(0) - resist.max(0)).clamp(0, 1000);
+        let key = format!("('player', {})", self.c.ids[i]);
+        let boss = self.raid.expect("raid").name_r.as_str();
+        if !self.chance(boss, k as i64, "'enemy'", ev, "status", key.as_str(), p) {
+            return false;
+        }
+        let r = &mut self.m[i].raid;
+        r.until[k] = until;
+        r.acc[k] += 200;
+        true
+    }
+    /// subscriptions.abnormal
+    fn abnormal(&mut self, i: usize, k: usize, ev: &Ev) {
+        if self.present(i) {
+            self.m[i].raid.ail |= 1 << k;
+            self.notify(Topic::AllyReceiveAbnormal, Who::M(i), ev, Note { value: Num::I(k as i64), ..Note::default() });
+        }
+    }
+    fn ignite(&mut self, i: usize, chance: i64, seconds: i64, ev: &Ev) {
+        if self.safe(i, STATE_SAFE) || self.tab.is_some() && !self.present(i) || !self.afflict(i, 1, chance, Dec::int(seconds), ev) {
+            return;
+        }
+        self.m[i].raid.burn_token += 1;
+        let token = self.m[i].raid.burn_token;
+        if !self.measure {
+            self.abnormal(i, 1, ev);
+        }
+        self.at(self.now.addi(1), P_END, E::Burning(i, token, seconds));
+    }
+    fn burning(&self, i: usize) -> bool {
+        self.m[i].raid.ail & 2 != 0
+    }
+    fn burn_tick(&mut self, i: usize, token: i64, left: i64) {
+        if self.m[i].raid.burn_token != token || !self.present(i) || !(self.measure || self.burning(i)) {
+            return;
+        }
+        let damage = self.share(i, 0);
+        self.hurt(i, damage, "炎上", &Ev::Text(&format!("('enemy', 'burn', {token}, {left})")), false);
+        if left > 1 {
+            self.at(self.now.addi(1), P_END, E::Burning(i, token, left - 1));
+        } else {
+            self.m[i].raid.ail &= !2;
+        }
+    }
+    /// GospelMartyrdomAction: level 1 to 4 draws that many of four debuffs, level 5 dies through invincibility.
+    fn martyr(&mut self, open: &str) {
+        for i in 0..self.c.field {
+            let n = self.m[i].raid.gospel;
+            if n == 0 || !self.present(i) {
+                continue;
+            }
+            if n < 5 {
+                let boss = self.raid.expect("raid").name_r.as_str();
+                let mut draws = [(0.0, 0); 4];
+                for (k, x) in draws.iter_mut().enumerate() {
+                    *x = (self.priority(boss, "'martyr'", &Ev::Text(&format!("{open}, {k})")), self.c.ids[i], "select"), k);
+                }
+                draws.sort_by(|a, b| fcmp(&a.0, &b.0));
+                if draws[..n as usize].iter().any(|x| x.1 == 1) {
+                    self.m[i].raid.down = self.now.addi(30); // DEF -50%. ATK, max HP and chain limits are not modelled
+                }
+                continue;
+            }
+            let kill = "殉教令 즉사";
+            self.note_taken(i, kill, |t| t.0 += 1);
+            if !self.measure {
+                self.m[i].invincible = Dec::ZERO;
+                self.lose(i, MARTYR_KILL, kill, &Ev::Text(&format!("{open})")), 99.0);
+            }
+        }
+    }
+    /// A field member started a normal attack, an action skill or its part of a chain.
+    fn acted(&mut self, i: usize, chain: bool) {
+        if self.blizzard && i < self.c.field {
+            let n = self.m[i].raid.acts;
+            self.m[i].raid.acts += 1;
+            if !(chain && self.c.common.safe[DOT_SAFE]) {
+                self.at(self.now, P_NORMAL, E::Freeze(i, n));
+            }
+        }
+    }
+    fn freeze_cost(&mut self, i: usize, n: i64) {
+        if self.present(i) {
+            let damage = self.share(i, 2);
+            self.hurt(i, damage, "ブリザード", &Ev::Text(&format!("('enemy', 'blizzard', {n})")), false);
+        }
+    }
+
+    // ---- boss tab: stages, facilities, boss clock (boss_tab.py) --------------------------------------------------
+
+    fn level(&self, tab: &'c Tab) -> &'c Level {
+        &tab.level[[0, 0, 1, 3, 2][self.phase as usize]]
+    }
+    fn body_defense(&mut self) {
+        if let Some(tab) = self.tab {
+            self.foe_mut(0).base = self.level(tab).defense;
+        }
+    }
+    fn pool(&mut self, max: i64, left: i64) {
+        let e = self.foe_mut(0);
+        (e.hp_max, e.hp) = (max as f64, left as f64);
+        self.body_defense();
+    }
+    /// 풍요의 여신상: every living member of the field, no crit, no element. Each heal takes one stack of hunger.
+    fn statue(&mut self, n: i64) {
+        let x = self.tab.and_then(|t| t.statue.as_ref()).expect("statue");
+        for j in 0..self.c.field {
+            if !self.present(j) {
+                continue;
+            }
+            let id = self.c.ids[j];
+            let u = self.priority("'facility'", "'statue'", &Ev::Text(&n.to_string()), id, "heal");
+            let more = (1000 + self.v(j, ix(112)) - self.v(j, ix(113))).max(0);
+            let value = (x.power * x.ratio * (1.0 - x.spread + 2.0 * x.spread * u) * more as f64 / 1000.0) as i64;
+            if value <= 0 {
+                continue;
+            }
+            let r = &mut self.m[j].raid;
+            r.hunger = (r.hunger - 1).max(0);
+            let (old, hp) = (self.m[j].hp, self.stats(j).hp);
+            let new = D1000.min(old.add(Dec::int(value).muli(1000).divi(hp)));
+            self.m[j].hp = new;
+            if !new.eq(old) {
+                self.invalidate(j, 7);
+            }
+            ev!(self, "heal", "facility", "statue|{id}|{value}|{}", new.sub(old));
+            let note = Note { recipient: Some(j), value: Num::I(value), ..Note::default() };
+            self.notify(Topic::ReceiveRecovery, Who::M(j), &Ev::Text(&format!("('statue', {n}, {id})")), note);
+        }
+        self.at(self.now.add(x.every), P_CLIP, E::Statue(n + 1));
+    }
+    /// 동결진: the body steps on it whenever it can be hit, then the trap is gone for its repair time.
+    fn trap(&mut self, n: i64) {
+        let x = self.tab.and_then(|t| t.trap.as_ref()).expect("trap");
+        if self.boss_in && self.foe(0).flags & 4 == 0 {
+            let r = self.status(0, FREEZE as i64, x.chance, x.seconds, BOSS, "'trap'", &Ev::Text(&n.to_string()));
+            note!(self, "trap", "{r}");
+            self.at(self.now.add(x.repair), P_CLIP, E::Trap(n + 1));
+        } else {
+            self.at(self.now.addi(1), P_CLIP, E::Trap(n));
+        }
+    }
+
+    /// Boss time at battle time t. A frozen boss waits, walks and charges slower, its motions keep their length.
+    fn boss_at(&self, t: Dec) -> Dec {
+        let lost = Dec::int(1).sub(Dec::int(self.tab.expect("boss tab").frozen).divi(1000));
+        let mut sum = Dec::ZERO;
+        for &(a, b) in self.t.slow.iter().filter(|s| s.0.lt(t)) {
+            sum = sum.add(lost.mul(t.min(b).sub(a)));
+        }
+        t.sub(sum)
+    }
+    fn boss_now(&self) -> Dec {
+        if self.t.slow.is_empty() {
+            self.now
+        } else {
+            self.boss_at(self.now)
+        }
+    }
+    fn battle_at(&self, mut b: Dec) -> Dec {
+        let rate = Dec::int(self.tab.expect("boss tab").frozen).divi(1000);
+        for &(start, end) in &self.t.slow {
+            if b.le(start) {
+                break;
+            }
+            if b.sub(start).le(rate.mul(end.sub(start))) {
+                return start.add(b.sub(start).div(rate));
+            }
+            b = b.add(Dec::int(1).sub(rate).mul(end.sub(start)));
+        }
+        b
+    }
+    /// Gives every pending event of the boss script a new time.
+    fn move_script(&mut self, to: impl FnMut(&Self, usize, Dec) -> Dec) {
+        self.move_events(|e| matches!(e, E::Phase(..)), to);
+    }
+    /// New times for the pending events that `mine` picks. The order of equal times stays.
+    fn move_events(&mut self, mine: impl Fn(&E) -> bool, mut to: impl FnMut(&Self, usize, Dec) -> Dec) {
+        let mut q = std::mem::take(&mut self.q).into_vec();
+        let mut k = 0;
+        for it in &mut q {
+            if self.slab[it.k as usize].as_ref().is_some_and(&mine) {
+                it.t = to(self, k, it.t);
+                it.f = it.t.approx();
+                k += 1;
+            }
+        }
+        self.q = q.into();
+    }
+    fn moved(&mut self) {
+        self.pose_gen += 1;
+        self.boss_pt.0 = NEVER;
+    }
+    /// The freeze or the step changed. Beyond this step the rate is not known yet.
+    fn retime(&mut self) {
+        // One pass over a taken queue: boss times with the old spans first, then the new spans, then the new times.
+        let mut q = std::mem::take(&mut self.q).into_vec();
+        let script = |s: &Self, it: &It| matches!(s.slab[it.k as usize], Some(E::Phase(..)));
+        let mine: Vec<Dec> = q.iter().filter(|it| script(self, it)).map(|it| self.boss_at(it.t)).collect();
+        let (now, boss, (slowable, end)) = (self.now, self.boss_now(), self.t.pace);
+        self.t.slow.retain(|s| s.0.lt(now));
+        self.t.slow.iter_mut().for_each(|s| s.1 = s.1.min(now));
+        let until = self.foe(0).until[FREEZE];
+        if slowable && until.gt(now) && end.gt(boss) {
+            let frozen = self.tab.expect("boss tab").frozen;
+            self.t.slow.push((now, until.min(now.add(end.sub(boss).muli(1000).divi(frozen)))));
+        }
+        let mut k = 0;
+        for it in &mut q {
+            if script(self, it) {
+                it.t = now.max(self.battle_at(mine[k]));
+                it.f = it.t.approx();
+                k += 1;
+            }
+        }
+        self.q = q.into();
+        self.moved();
+    }
+    fn set_pace(&mut self, slowable: bool, span: Dec) {
+        self.t.pace = (slowable, self.boss_now().add(span));
+        if !self.t.slow.is_empty() || self.foe(0).until[FREEZE].gt(self.now) {
+            self.retime();
+        }
+    }
+    /// The running motion ends earlier or later: every later event of the boss moves with its end.
+    fn shift(&mut self, delta: Dec) {
+        self.move_script(|s, _, t| if t.gt(s.now) { s.now.max(t.add(delta)) } else { t });
+        if self.phase < ASSAULT {
+            self.move_start += delta.f64();
+            self.moved();
+        }
+    }
+
+    // ---- boss tab: what the named actions do ------------------------------------------------------------
+
+    fn act_part(&mut self, tab: &'c Tab, part: Part, wait: Dec) {
+        let next = match part {
+            Part::Barrier => tab.barrier.as_ref().map(|_| (Dec::ZERO, P::Raise)),
+            Part::Heart => tab.heart.as_ref().map(|x| (x.count, P::CountBurning)),
+            Part::Dread => tab.dread.as_ref().map(|x| (x.at, P::Dread)),
+            Part::Sinner => tab.sinner.as_ref().map(|x| (x.at, P::Sinner)),
+            Part::Fanatic => tab.fanatic.as_ref().map(|x| (x.at, P::Fanatic)),
+            Part::Appeal => tab.appeal.map(|x| (x.0, P::Boast)),
+            Part::Stardust => tab.stardust.map(|x| (x.0, P::Stardust)),
+            Part::Cure => tab.cure.map(|x| (x.0, P::Cure)),
+            Part::Grace => tab.grace.map(|x| (x.0, P::Grace)),
+            // After the summon of the same instant.
+            Part::Flock => tab.grace.filter(|_| self.phase < ASSAULT).map(|_| (Dec::new(1, -2), P::NoFlock)),
+        };
+        if let Some((at, p)) = next {
+            self.later(wait.add(at), p);
+        }
+    }
+    fn gimmick(&mut self, p: P, tab: &'c Tab) {
+        match p {
+            P::Raise => {
+                let x = tab.barrier.as_ref().expect("barrier");
+                self.t.barrier = if self.phase != ASSAULT { fdiv(self.foe(0).hp_max as i64 * x.hp, 1000) } else { 0 };
+                self.t.barrier_from = self.now;
+                self.t.barriers.push((self.now, None));
+                self.later(x.seconds, P::Lower);
+            }
+            P::Lower => {
+                let x = tab.barrier.as_ref().expect("barrier");
+                if self.t.barrier != 0 {
+                    self.t.barrier = 0;
+                    self.later(x.length.sub(x.seconds).sub(Dec::new(1, -3)), P::Through);
+                }
+            }
+            // Not broken: resonance up and a share of everybody's max HP is gone for good. HP above the new maximum is cut off.
+            P::Through => {
+                let x = tab.barrier.as_ref().expect("barrier");
+                note!(self, "barrier_held", "");
+                self.resonate(x.resonance);
+                for i in 0..self.c.field {
+                    if self.present(i) {
+                        let max = self.stats(i).hp;
+                        let hp = self.m[i].hp.muli(max);
+                        self.lower_stat(i, ix(81), x.max_hp, None);
+                        let max = self.stats(i).hp;
+                        self.m[i].hp = D1000.min(hp.divi(max));
+                        self.refresh();
+                    }
+                }
+            }
+            P::Dread => {
+                let x = tab.dread.as_ref().expect("dread");
+                let (ids, text) = self.reached_by(0, "Skill001B", x.targets);
+                for i in ids {
+                    if self.safe(i, STATE_SAFE) {
+                        continue;
+                    }
+                    if let Some(g) = self.c.prof[i].gauge {
+                        self.m[i].gauge = Dec::ZERO.max(self.m[i].gauge.sub(Dec::int(g).muli(x.charge).divi(1000)));
+                    }
+                    let ev = Ev::Text(&text);
+                    let k = self.level_of_faith();
+                    if self.afflict(i, 4, x.value[k], x.seconds[k], &ev) {
+                        self.abnormal(i, 4, &ev);
+                        let end = self.m[i].raid.until[4];
+                        self.stop(i, end);
+                        self.at(end, P_END, E::Recovered(i, 4, end));
+                    }
+                }
+            }
+            P::Sinner => {
+                let x = tab.sinner.as_ref().expect("sinner");
+                for i in self.reached_by(1, "Skill003A", x.targets).0 {
+                    for code in [ix(11), ix(21)] {
+                        let k = self.level_of_faith();
+                        self.lower_stat(i, code, x.value[k], Some(x.seconds[k]));
+                    }
+                }
+            }
+            P::Fanatic => {
+                let x = tab.fanatic.as_ref().expect("fanatic");
+                let (ids, text) = self.reached_by(2, "Skill003B", x.targets);
+                for i in ids {
+                    if self.safe(i, SKILL_SAFE) {
+                        continue;
+                    }
+                    let value = fdiv(self.stats(i).hp * x.value[self.level_of_faith()], 1000);
+                    self.hurt(i, value, "Skill003B", &Ev::Text(&text), false);
+                    let e = self.foe_mut(0);
+                    let gain = value.min((e.hp_max - e.hp) as i64);
+                    e.hp += gain as f64;
+                    self.t.dealt -= gain;
+                }
+            }
+            P::Boast => {
+                let (_, code, v, seconds) = tab.appeal.expect("appeal");
+                self.brace(code, v, seconds);
+            }
+            P::Stardust => {
+                let (_, up, seconds) = tab.stardust.expect("stardust");
+                self.t.star_up = (self.now.add(seconds), up * self.t.eaten);
+            }
+            P::Cure => {
+                let (_, heal, more, crest) = tab.cure.expect("cure");
+                let ids = self.fires();
+                self.heal_enemy(0, heal + more * ids.len() as i64);
+                for i in ids {
+                    for code in [PASSION, IMPACT] {
+                        let held = self.m[i].stacks[code];
+                        if held != 0 {
+                            self.stack(i, code, -crest.min(held), "'FlameCure'", &Ev::Text(""), i, None);
+                        }
+                    }
+                }
+            }
+            P::Grace => self.raise(0, self.level_of_faith()),
+            P::NoFlock => {
+                if self.adds.is_empty() {
+                    let (at, length, planned) = tab.grace.expect("grace");
+                    self.later(at.sub(Dec::new(1, -2)), P::Grace);
+                    self.shift(length.sub(planned));
+                }
+            }
+            P::Doze => {
+                if self.t.asleep {
+                    let (every, heal, ice) = tab.hibernation;
+                    self.heal_enemy(0, heal);
+                    self.ice += ice;
+                    self.later(every, P::Doze);
+                }
+            }
+            P::MayWake => {
+                self.t.sleep_over = true;
+                self.check_clear(false);
+            }
+            _ => unreachable!("main script"),
+        }
+    }
+    fn fires(&self) -> Vec<usize> {
+        (0..self.c.field).filter(|&i| self.present(i) && self.burning(i)).collect()
+    }
+    fn break_barrier(&mut self) {
+        let x = self.tab.and_then(|t| t.barrier.as_ref()).expect("barrier");
+        let took = self.now.sub(self.t.barrier_from);
+        *self.t.barriers.last_mut().expect("barrier") = (self.t.barrier_from, Some(took));
+        note!(self, "barrier_broken", "{:?}", took.f64());
+        self.pulsation();
+        self.shift(took.add(x.down).sub(x.length));
+    }
+    /// A stat of a member goes down, None: for good.
+    fn lower_stat(&mut self, i: usize, code: usize, v: i64, seconds: Option<Dec>) {
+        if self.safe(i, STATE_SAFE) {
+            return;
+        }
+        let end = self.now.add(seconds.unwrap_or(Dec::int(1_000_000)));
+        self.grant += 1;
+        let k = TKey { j: i, code, actor: BOSS, own: 0, src: Src::Grant(self.grant) };
+        self.put_timed(k, v, end, false);
+        if seconds.is_some() {
+            self.at(end, P_END, E::Clear(k, end));
+        }
+    }
+    /// Skill001B of 기아 feeds the boss by the share of HP it takes.
+    fn beta(&mut self, tab: &'c Tab, i: usize, damage: i64) {
+        if let (Some((per, delay)), true) = (tab.beta, damage > 0 && self.present(i)) {
+            let extra = ((damage * 100) as f64 / self.stats(i).hp as f64) as i64 / per;
+            if extra != 0 {
+                self.later(delay, P::Feed(extra));
+            }
+        }
+    }
+    /// Members that a skill of 천사 reaches: faith + extra at random, without those who dodge it. And the text of the event.
+    fn reached_by(&mut self, k: usize, name: &str, extra: i64) -> (Vec<usize>, String) {
+        let serial = self.t.drawn[k];
+        self.t.drawn[k] += 1;
+        let text = format!("('enemy', '{name}', ('state', {serial}))");
+        let ids = (0..self.c.field).filter(|&i| self.present(i)).collect();
+        let boss = self.raid.expect("raid").name_r.as_str();
+        let ids = self.drawn(ids, boss, &text, self.level_of_faith() + extra as usize);
+        // A use of its own, apart from the action's hits.
+        let using = (1000 + k as i64, serial);
+        (ids.into_iter().filter(|&i| !self.avoids(i, name, using, &text, &Ev::Text(&text))).collect(), text)
+    }
+    /// Cannot act: the running motion is cut and its charge is lost, no force chain, no dodge. The gauge goes on filling.
+    fn stop(&mut self, i: usize, end: Dec) {
+        let now = self.now;
+        let m = &mut self.m[i];
+        m.epoch += 1;
+        m.action_until = now;
+        m.immune = Dec::ZERO;
+        (m.busy, m.tail, m.raid.stopped) = (end, end, end);
+        note!(self, "stopped", "{}|{:?}", self.c.ids[i], end.f64());
+        if self.c.prof[i].gauge.is_some() {
+            self.check_ready(i);
+        }
+    }
+
+    /// Paralysis taken away: the member acts from now on. What waited for the end of the stop moves here, nothing is added.
+    fn release(&mut self, i: usize) {
+        let (now, end) = (self.now, std::mem::take(&mut self.m[i].raid.stopped));
+        if end.le(now) || !self.m[i].busy.eq(end) {
+            return;
+        }
+        (self.m[i].busy, self.m[i].tail) = (now, now);
+        self.move_events(|e| matches!(e, E::Normal(j, _) | E::Ready(j) if *j == i), |_, _, t| if t.eq(end) { now } else { t });
+        note!(self, "released", "{}", self.c.ids[i]);
+        self.wake_followers();
+    }
+
+    // ---- boss tab: assault and line 3 -------------------------------------------------------------------
+
+    /// What the begin() of a line does, for a stage of this section.
+    fn stage(&mut self, phase: u8) {
+        self.origin = self.point(0);
+        self.t.walks.clear();
+        self.phase = phase;
+        self.held_kind = NEVER as u8;
+        self.waiting = false;
+        self.t.barrier = 0;
+        self.moved();
+        note!(self, "phase", "");
+        self.start_script();
+    }
+    /// The transition itself takes no battle time.
+    fn enter_assault(&mut self, tab: &'c Tab) {
+        self.stage(ASSAULT);
+        self.pool(tab.assault, tab.assault);
+        let (code, cut, seconds) = tab.entry_cut;
+        if cut != 0 {
+            self.brace(code, cut, seconds);
+        }
+        if tab.entry_fire != 0 {
+            self.set_fire(self.hellfire + tab.entry_fire);
+        }
+        if tab.entry_resonance != 0 {
+            self.resonate(tab.entry_resonance);
+        }
+        if let Some((chance, seconds)) = tab.entry_burn {
+            let ids: Vec<usize> = (0..self.c.field).filter(|&i| self.present(i) && self.boss_reaches(i)).collect();
+            for i in ids {
+                self.ignite(i, chance, seconds, &Ev::Text("('enemy', 'ModeChange', 0, 0)"));
+            }
+        }
+        self.row(0, false, 0);
+    }
+    /// boss_tab.guard: a damage cut of the body, the highest of a code counts.
+    fn brace(&mut self, code: usize, cut: i64, seconds: Dec) {
+        let end = self.now.add(seconds);
+        self.t.guards.push((code, cut, end));
+        let mods = &mut self.foe_mut(0).mods;
+        match mods.iter_mut().find(|m| m.0 == code) {
+            Some(m) => m.1 = m.1.max(cut),
+            None => mods.push((code, cut)),
+        }
+        self.at(end, P_CUT, E::EndCut(code));
+    }
+    fn end_cut(&mut self, code: usize) {
+        let now = self.now;
+        self.t.guards.retain(|g| g.2.gt(now));
+        let left = self.t.guards.iter().filter(|g| g.0 == code).map(|g| g.1).max().unwrap_or(0);
+        self.foe_mut(0).mods.iter_mut().filter(|m| m.0 == code).for_each(|m| m.1 = left);
+    }
+    fn break_assault(&mut self) {
+        let tab = self.tab.expect("boss tab");
+        self.t.broken = Some(self.now);
+        self.t.break_queued = false;
+        self.phase_flags(0, false);
+        self.stage(LAST);
+        self.pool(tab.line, tab.last);
+        note!(self, "assault_break", "");
+        for (n, _) in self.adds.clone() {
+            let victim = self.key(n);
+            self.remove_add(n, true);
+            self.notify(Topic::DeadEnemy, Who::None, &Ev::Death(&victim, Some(&Ev::Text("'assault_break'"))), Note::default());
+        }
+        let (count, energy, delay) = tab.orbs;
+        for _ in 0..count {
+            self.at(self.now.add(delay), P_CLOCK, E::BreakOrb(energy));
+        }
+        self.row(1, false, 0);
+    }
+    /// boss_tab.step: rows of an action list until one takes time.
+    fn row(&mut self, list: usize, mut looped: bool, mut n: usize) {
+        let tab = self.tab.expect("boss tab");
+        loop {
+            let rows = &tab.lists[list];
+            if n == rows[usize::from(looped)].len() {
+                (looped, n) = (true, 0);
+            }
+            let mut row = rows[usize::from(looped)][n];
+            n += 1;
+            let asked = match row {
+                Row::Skill(a, _) => Some(a),
+                // one question for the whole choice, before it is made
+                Row::Pick(k) => match tab.picks[k][0] {
+                    Row::Skill(a, _) | Row::Unless(a, ..) => Some(a),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if asked.is_some_and(|a| self.jammed(a)) {
+                continue;
+            }
+            self.t.place = (list, looped, n);
+            if let Row::Pick(k) = row {
+                let text = format!("({}, {})", ["'assault'", "'broken'"][list], self.t.picks[list]);
+                self.t.picks[list] += 1;
+                let boss = self.raid.expect("raid").name_r.as_str();
+                let u = self.priority(boss, "'enemy_pick'", &Ev::Text(&text), 0, "select");
+                let x = &tab.picks[k];
+                row = x[((u * x.len() as f64) as usize).min(x.len() - 1)];
+            }
+            match row {
+                Row::Wait(t) | Row::Walk(t, ..) | Row::Charge(t) => self.set_pace(true, t),
+                _ => self.set_pace(false, Dec::ZERO),
+            }
+            let mut span = Dec::ZERO;
+            match row {
+                Row::Skill(a, t) => {
+                    self.act(a, self.now);
+                    span = t;
+                }
+                Row::Unless(a, t, skip) => {
+                    if self.adds.is_empty() {
+                        self.act(a, self.now);
+                        n += skip;
+                        self.t.place = (list, looped, n);
+                        span = t;
+                    }
+                }
+                Row::Pose(t) => span = t,
+                Row::Wait(t) => {
+                    self.normals(t);
+                    span = t;
+                }
+                Row::Walk(t, d, speed) => {
+                    let start = self.boss_now().f64();
+                    self.t.walks.push((start, d, speed));
+                    self.moved();
+                    self.normals(t);
+                    span = t;
+                }
+                Row::Charge(t) => {
+                    self.phase_flags(28, false);
+                    span = t;
+                }
+                Row::Strike => return self.at(self.now, P_ENTRY, E::Whole),
+                Row::Summon(cmd, kind, r, by_faith, delay) => {
+                    let r = if by_faith { Some(self.c.ctx.faith[self.level_of_faith()]) } else { r };
+                    self.summon(cmd, kind, r, delay);
+                }
+                Row::Hush(t) => self.normal_end = self.boss_now().add(t),
+                Row::Resume => self.normal_end = self.boss_now(),
+                // resume_boss goes on
+                Row::Nightmare(limit) => {
+                    self.t.clear_limit = limit;
+                    return self.hide(NIGHTMARE);
+                }
+                // wake goes on
+                Row::Hibernate(t) => return self.sleep(tab, t),
+                Row::Faith => self.faith_check(),
+                Row::Appeal(a) => self.pattern_call(P::Appeal(a)),
+                Row::Predation(t) => self.later(t, P::Predation),
+                Row::Burn(t) => self.later(t, P::Burn),
+                Row::Resonate(v, t) => self.later(t, P::Resonate(v)),
+                Row::Pulse(t) => self.later(t, P::Pulsation),
+                Row::Absorb(t) => self.later(t, P::Absorb),
+                Row::Meteor(shower) => self.pattern_call(P::Meteor(shower)),
+                Row::Pick(_) => unreachable!("nested choice"),
+            }
+            if !span.is_zero() {
+                return self.later(span, P::Row(list, looped, n));
+            }
+        }
+    }
+    fn go_on(&mut self) {
+        let paused = self.normal_end; // the pause of the normals has its own clock
+        self.start_script();
+        self.normal_end = self.normal_end.max(paused);
+        let (list, looped, n) = self.t.place;
+        self.row(list, looped, n);
+    }
+    /// Hibernation of 빙하: no damage, no target, until every add is gone.
+    fn sleep(&mut self, tab: &'c Tab, seconds: Dec) {
+        (self.t.asleep, self.t.sleep_over) = (true, false);
+        let mut live = Ids::new();
+        self.adds.iter().for_each(|a| live.push(a.0));
+        self.set_live(live);
+        self.boss_in = false;
+        self.phase_flags(29, false);
+        self.later(tab.hibernation.0, P::Doze);
+        self.later(seconds, P::MayWake);
+    }
+    fn wake(&mut self) {
+        self.t.asleep = false;
+        self.boss_in = true;
+        let mut live = self.live;
+        live.push(0);
+        self.set_live(live);
+        self.phase_flags(0, false);
+        self.go_on();
+    }
+    fn tab_result(&self) -> TabResult {
+        let (t, ids) = (&self.t, &self.c.ids);
+        let f = |x: Option<Dec>| x.map(|x| x.f64());
+        TabResult {
+            won: f(t.won),
+            entry: f(t.entry),
+            broken: f(t.broken),
+            failed: f(t.failed),
+            lost: f(t.lost),
+            stage: self.phase as i64,
+            dealt: t.dealt,
+            barriers: t.barriers.iter().map(|b| (b.0.f64(), f(b.1))).collect(),
+            fallen: t.fallen.iter().map(|x| (ids[x.0], x.1.f64(), x.2 as i64)).collect(),
+            down: (0..self.c.field).filter(|&i| self.m[i].hp.is_zero()).map(|i| ids[i]).collect(),
+        }
+    }
+
     /// Adds walk up, then attack as long as that generation lives.
     fn add_walk(&mut self, n: Id, enemy: i64) {
-        let c = self.c;
-        if c.ctx.raiders.get(&enemy).is_none_or(|r| r.hits.is_empty()) {
+        if self.raiders.get(&enemy).is_none_or(|r| r.hits.is_empty()) {
             return;
         }
         let (x, z) = self.point(n);
         let goal = self.pose().0 - 5.5;
-        let t = (hypot((x - goal).max(0.0), z) - 1.5).max(0.0) / c.ctx.foes[&enemy].speed;
-        // The timer of the first attack starts when the unit is made. Shortest text, as str(round(x, 3)).
-        let t = format!("{:.3}", t.max(c.ctx.raiders[&enemy].interval.f64()));
-        let t = t.trim_end_matches('0');
-        let t = Dec::parse(&if t.ends_with('.') { format!("{t}0") } else { t.into() }).expect("walk time");
+        let t = (hypot((x - goal).max(0.0), z) - 1.5).max(0.0) / self.foe_db[&enemy].speed;
+        let into = self.outside(n, None);
+        let t = match self.far_shot(n) {
+            _ if into != 0.0 => {
+                let holds = self.hold_adds && !(self.foe(n).intro && self.main().is_some());
+                let x = if holds { x } else { x.min(self.edge()) };
+                into + match self.far_shot(n) {
+                    Some(shot) => x - self.shot_goal(shot, x, goal + self.foe(n).body.b[2] / 2.0),
+                    None => hypot((x - goal).max(0.0), z) - 1.5,
+                }.max(0.0) / self.foe_db[&enemy].speed
+            }
+            Some(shot) => (x - self.shot_goal(shot, x, goal + self.foe(n).body.b[2] / 2.0)).max(0.0) / self.foe_db[&enemy].speed,
+            None => t,
+        };
+        let t = if self.walk().is_some() { 0.0 } else { t }; // add_attack looks whether somebody is in reach
+        // The timer of the first attack starts when the unit is made.
+        let t = Self::thousandths(t.max(self.raiders[&enemy].interval.f64()));
         let uid = self.foe(n).uid;
         self.at(self.now.add(t), P_AUTO, E::AddAct(n, uid));
     }
     fn attacker(&self, n: Id, uid: u32) -> Option<&'c Raider> {
         let e = self.foes.get(n as usize)?.as_ref()?;
-        (e.uid == uid).then(|| &self.c.ctx.raiders[&e.enemy])
+        (e.uid == uid).then(|| &self.raiders[&e.enemy])
+    }
+    /// ATK, crit chance, crit damage and repeat chance of an add.
+    fn add_nums(&self, n: Id, row: &Raider) -> (i64, i64, i64, i64) {
+        match self.tab {
+            Some(t) => {
+                let e = self.foe(n);
+                let x = t.adds[&e.enemy].nums[e.grade];
+                (x.attack, x.crit, x.crit_damage, x.combo)
+            }
+            None => (self.c.incoming.expect("enemy ATK")[2], row.crit, row.crit_damage, row.combo),
+        }
     }
     /// An add that holds strikes only what its own attack box covers from the spawn point, one that advances has walked up.
     fn reaches(&mut self, n: Id) -> bool {
+        if self.walk().is_some() {
+            return !self.in_reach(n).is_empty() || self.aimed(n).is_none();
+        }
         if !self.hold_adds {
             return true;
         }
         let (x, z) = self.point(n);
         let body = &self.foe(n).body;
         let [typ, reach, depth, _, high] = body.attack;
-        let gap = x - body.b[2] / 2.0 - (self.pose().0 - 5.5);
+        let width = body.b[2];
+        let gap = x - width / 2.0 - (self.pose().0 - 5.5);
+        if let Some((low, high, _)) = self.far_shot(n) {
+            return low <= gap && gap <= high;
+        }
         if typ == 1.0 {
             gap <= if reach != 0.0 { reach } else { high } && z.abs() <= depth / 2.0 + 0.5
         } else {
@@ -2811,35 +4994,76 @@ impl<'c> Sim<'c> {
     }
     fn add_attack(&mut self, n: Id, uid: u32) {
         let Some(row) = self.attacker(n, uid) else { return };
-        if !self.reaches(n) {
-            self.at(self.now.add(row.interval), P_AUTO, E::AddAct(n, uid));
-            return;
+        // The target of a walking add is chosen when the attack begins. Nobody in reach: it looks again soon.
+        let walk = self.walk().filter(|_| !self.hold_adds);
+        let numb = self.jam().is_some() && self.numb(n);
+        if walk.is_none() && numb {
+            return self.hold_still(n, uid, None);
         }
+        if let Some(t) = walk.and_then(|_| self.wait_outside(n)) {
+            return self.at(t, P_AUTO, E::AddAct(n, uid));
+        }
+        let reach = self.reaches(n);
+        if let (false, Some(w)) = (reach, walk) {
+            return self.at(self.now.add(w.every), P_AUTO, E::AddAct(n, uid));
+        }
+        if walk.is_some() {
+            self.foe_mut(n).struck = self.in_reach(n).first().copied();
+        }
+        if numb {
+            return self.hold_still(n, uid, None);
+        }
+        if let Some(jam) = self.jam().filter(|_| reach && self.foe(n).active(5, self.now) && !self.foe(n).active(6, self.now)) {
+            if self.outside(n, None) == 0.0 && self.charmed(n, jam.charm) {
+                return self.at(self.now.add(row.interval), P_AUTO, E::AddAct(n, uid));
+            }
+        }
+        let rest = self.resting(n);
+        if rest != 0.0 {
+            return self.at(self.now.add(Self::thousandths(rest + 0.001)), P_AUTO, E::AddAct(n, uid));
+        }
+        if !reach {
+            return self.at(self.now.add(row.interval), P_AUTO, E::AddAct(n, uid));
+        }
+        self.first_deed(n);
+        self.start_flight(n, uid);
         let serial = self.foe(n).acts;
         self.foe_mut(n).acts += 1;
         for (k, h) in row.hits.iter().enumerate() {
             self.at(self.now.add(h.0), P_AUTO, E::AddBlow(n, uid, serial, k));
         }
+        let wait = self.next_wait(n, row, serial);
+        let wait = self.frozen_wait(n, wait, row.length);
+        self.at(self.now.add(row.length).add(wait), P_AUTO, E::AddAct(n, uid));
+    }
+    /// Seconds between the end of a normal attack or heal and the next one.
+    fn next_wait(&mut self, n: Id, row: &Raider, serial: i64) -> Dec {
         // UnitAttackContinuous: the chance drops by 100 per mille per success, a failure starts over.
         let key = self.key(n);
-        let p = (row.combo - 100 * self.foe(n).repeats).max(0);
-        let again = self.chance("'add'", "'combo'", &key, &Ev::Text(&serial.to_string()), "combo", n as i64, p);
+        let p = (self.add_nums(n, row).3 - 100 * self.foe(n).repeats).max(0);
+        // The boss tab leaves the slot out: the key of the add tells it already.
+        let seat = if self.tab.is_some() || self.main().is_some_and(|m| m.add_seat) { 0 } else { n as i64 };
+        let again = self.chance("'add'", "'combo'", &key, &Ev::Text(&serial.to_string()), "combo", seat, p);
         let e = self.foe_mut(n);
         e.repeats = if again { e.repeats + 1 } else { 0 };
-        let wait = if again { REPEAT_WAIT } else { row.interval };
-        self.at(self.now.add(row.length).add(wait), P_AUTO, E::AddAct(n, uid));
+        if again { REPEAT_WAIT } else { row.interval }
     }
     fn add_land(&mut self, n: Id, uid: u32, serial: i64, k: usize) {
         let c = self.c;
         let Some(row) = self.attacker(n, uid) else { return };
-        let ids: Vec<usize> = (0..c.field).filter(|&i| self.present(i)).collect();
+        if self.jam().is_some() && self.numb(n) {
+            return; // its motion is cut
+        }
+        let ids: Vec<usize> = (0..c.field).filter(|&i| self.present(i) && self.can_strike(n, i)).collect();
         if ids.is_empty() {
             return;
         }
         let whole = format!("('add', {}, {serial})", self.key(n));
         let text = format!("{}, {k})", &whole[..whole.len() - 1]);
         let ev = Ev::Text(&text);
-        let i = match row.who {
+        // fly_hate: a harpy strikes the member that its running attack is aimed at.
+        let who = if c.common.aim.fly_hate.is_some() && self.foe_db[&self.foe(n).enemy].flies && self.foe(n).struck.is_some_and(|i| ids.contains(&i)) { &Reach::Near } else { &row.who };
+        let i = match who {
             Reach::Far => ids.into_iter().max_by(|&a, &b| fcmp(&c.stand[a], &c.stand[b]).then_with(|| c.ids[a].cmp(&c.ids[b]))).unwrap(),
             Reach::Random => {
                 let mut v = vec![];
@@ -2848,6 +5072,7 @@ impl<'c> Sim<'c> {
                 }
                 v.into_iter().min_by(|a, b| fcmp(&a.0, &b.0)).unwrap().1
             }
+            Reach::Near if self.foe(n).struck.is_some_and(|i| ids.contains(&i)) => self.foe(n).struck.unwrap(),
             Reach::Near => {
                 let z = self.point(n).1;
                 let far = |i: usize| 5.0 * c.stand[i] + 7.5 * (self.lane(i) - z).abs();
@@ -2855,8 +5080,9 @@ impl<'c> Sim<'c> {
                 ids.into_iter().min_by(|&a, &b| order(a, b).then_with(|| c.ids[a].cmp(&c.ids[b]))).unwrap()
             }
         };
-        let attack = c.incoming.expect("enemy ATK")[2];
-        self.enemy_hit(i, attack, row.hits[k].1, false, "잡몹 평타", (-1 - uid as i64, serial), &whole, &ev, row.crit, row.crit_damage, false);
+        let (force, crit, crit_damage, _) = self.add_nums(n, row);
+        let attack = fdiv(force * (1000 + self.enemy_up(n)), 1000);
+        self.enemy_hit(i, attack, row.hits[k].1, false, "잡몹 평타", (-1 - uid as i64, serial), &whole, &ev, crit, crit_damage, false);
     }
 
     // ---- normal attacks (clip_dispatch.Dispatch) -----------------------------------------------
@@ -2874,7 +5100,343 @@ impl<'c> Sim<'c> {
             }
         }
     }
+    // ---- tab_walk.py ------------------------------------------------------------------------------
+
+    fn walk(&self) -> Option<&'c Walk> {
+        match self.tab {
+            Some(t) => t.walk.as_ref(),
+            None => self.main()?.walk.as_ref(),
+        }
+    }
+    fn main(&self) -> Option<&'c Main> {
+        self.c.common.main.as_ref()
+    }
+    fn late(&self) -> Late {
+        self.tab.map_or_else(|| self.main().map_or(Late::Off, |m| m.late), |t| t.late)
+    }
+    fn heart(&self) -> Option<&'c Heart> {
+        match self.tab {
+            Some(t) => t.heart.as_ref(),
+            None => self.main()?.heart.as_ref().map(|x| &x.0),
+        }
+    }
+    /// Minions on the field at the start, with their places.
+    fn start_group(&self) -> &'c [(i64, (f64, f64))] {
+        match (self.tab, self.main(), self.pat) {
+            (Some(t), ..) => &t.group,
+            (_, Some(m), Some(p)) => m.group.get(&p.name).map_or(&[], |v| v),
+            _ => &[],
+        }
+    }
+    /// Scenario.cast_safe: the member is in its own skill or chain motion and `part` does nothing to it.
+    fn safe(&self, i: usize, part: usize) -> bool {
+        self.c.common.safe[part] && self.m[i].immune.gt(self.now)
+    }
+    fn cast_guard(&mut self, i: usize, until: Dec) {
+        self.m[i].immune = self.m[i].immune.max(until);
+    }
+    /// What the affection points of member i leave of a charge.
+    fn bonded(&self, i: usize, value: Dec) -> Dec {
+        self.c.common.bond.get(i).map_or(value, |b| value.muli(1000 + b.1).divi(1000))
+    }
+    fn own_place(&mut self, i: usize) -> (f64, f64) {
+        let stand = self.c.caster[i].as_ref().expect("unsupported: member without a place").stand;
+        match self.m[i].spot {
+            Some(p) => (self.face(0).0 + p.0, p.1),
+            None => (self.face(0).0 - stand, self.lane(i)),
+        }
+    }
+    /// hate_first: the first target of an action. which: 0 normal, 1 enhanced, 2 skill.
+    fn most_hated(&mut self, i: usize, which: usize) -> Ids {
+        let mut ids = self.candidates();
+        if self.c.common.aim.hate_first.as_ref().expect("hate_first").member[i][which].1 {
+            ids = ids.keep(|n| n == 0 || !self.foe_db[&self.foe(n).enemy].flies);
+        }
+        self.ranked(ids, Order::Hate, i).cut(1)
+    }
+    /// fc_place.window: metres to the face of an enemy at which the action begins, near and far, and half its depth.
+    fn window(&self, i: usize, which: usize) -> Option<(f64, f64, f64)> {
+        let w = self.c.common.aim.hate_first.as_ref().expect("hate_first");
+        let rule = w.member[i][which].0.as_ref().filter(|r| r.kind != 0)?;
+        Some(self.reach_of(i, rule, w.start))
+    }
+    fn reach_of(&self, i: usize, rule: &Range, start: f64) -> (f64, f64, f64) {
+        let more = 1.0 + self.v(i, ix(4001)) as f64 / 1000.0;
+        if rule.kind == 1 {
+            return (0.0, start * rule.far * more, rule.depth / 2.0);
+        }
+        let scale = if i >= self.c.nf { 2.0 } else { 1.0 };
+        let (low, high) = (rule.low * scale, rule.high * more * scale);
+        let free = (1.0 - start) / 2.0 * (high - low);
+        (low + free, high - free, rule.depth / 2.0)
+    }
+    /// fc_place.within: those whose face is within near and far of `own`, minions also in depth.
+    fn within(&mut self, ids: Ids, own: (f64, f64), (near, far, half): (f64, f64, f64)) -> Ids {
+        ids.keep(|j| {
+            let gap = self.face(j).0 - own.0;
+            near - 1e-6 <= gap && gap <= far + 1e-6 && (j == 0 || (self.point(j).1 - own.1).abs() <= half + 0.5 + 1e-6)
+        })
+    }
+    /// fc_place.startable: the enemies on which a normal (0), enhanced (1) or skill action (2) that asks the hate list can begin now.
+    /// None: no such action, its place is not known, or nobody is within reach (we let it begin, the game would let the member walk).
+    fn startable(&mut self, i: usize, action: usize, targets: &[Id]) -> Option<Rc<[(Id, u32)]>> {
+        let c = self.c;
+        if !c.common.aim.cut_first || self.pat.is_none() || targets.first().is_none_or(|&j| member(j).is_some()) {
+            return None;
+        }
+        let w = c.caster[i].as_ref()?;
+        let rule = if action == 2 { &w.range[0] } else { &w.strike[action] };
+        let ids = self.candidates();
+        let mut ids = self.reachable(ids, i, action);
+        if let Some(rule) = rule.as_ref().filter(|r| r.kind != 0) {
+            let own = self.own_place(i);
+            ids = self.within(ids, own, self.reach_of(i, rule, 0.8));
+        }
+        (!ids.is_empty()).then(|| self.stamp(&ids).into())
+    }
+    /// clip_dispatch.aimed_at: the target of the action; if the action could not have begun on it, the one that the hit check has left.
+    fn aimed_at(&self, x: &Cast, ids: &[Id], asks: bool) -> Option<Id> {
+        let aim = self.retain(&x.targets).first().copied()?;
+        if asks && !self.begun(x).contains(&aim) { ids.first().copied() } else { Some(aim) }
+    }
+    fn begun(&self, x: &Cast) -> Ids {
+        let mut out = Ids::new();
+        x.started.iter().flat_map(|a| a.iter()).filter(|a| self.holds(**a)).for_each(|a| out.push(a.0));
+        out
+    }
+    /// fc_place.leader_away: None = the action begins now, else the seconds after which member i asks again.
+    fn leader_away(&mut self, i: usize, which: usize, n: Id) -> Option<Dec> {
+        let c = self.c;
+        let w = c.common.aim.hate_first.as_ref().expect("hate_first");
+        let stand = c.caster[i].as_ref()?.stand;
+        let (near, far, half) = self.window(i, which)?;
+        let own = self.own_place(i);
+        let (x, z) = (self.face(n).0, self.point(n).1);
+        let gap = x - own.0;
+        if !w.walk {
+            return (gap > far + 1e-6 && (w.far[i] || self.v(i, ix(603)) > 0)).then(|| Self::thousandths(w.step));
+        }
+        let now = self.nowf;
+        let live = self.live;
+        let line = live.iter().map(|&j| self.point(j).0).fold(f64::INFINITY, f64::min);
+        let goal = if self.m[i].going_back {
+            (line - w.line, own.1)
+        } else if near - 1e-6 <= gap && gap <= far + 1e-6 && (n == 0 || (z - own.1).abs() <= half + 0.5 + 1e-6) {
+            if std::mem::take(&mut self.m[i].walking) {
+                let k = self.m[i].walks;
+                self.m[i].walks += 1;
+                let u = self.priority(c.ids[i], "'walk'", &Ev::Text(&k.to_string()), 0, "select");
+                self.m[i].rest = now + w.pause * (0.8 + 0.4 * u);
+            }
+            if own.0 > line + w.line + 1e-6 {
+                self.m[i].going_back = true; // CheckBattleLineConditional: after this action
+            }
+            return None;
+        } else {
+            if now < self.m[i].rest {
+                return Some(Self::thousandths(w.step.min(self.m[i].rest - now).max(0.05)));
+            }
+            let step = if gap > far { gap - far } else if gap < near { gap - near } else { 0.0 };
+            let home = self.face(0).0 - stand;
+            let gz = if (z - own.1).abs() <= half + 0.5 { own.1 } else { z + if own.1 > z { half } else { -half } };
+            ((home - w.left).max((own.0 + step).min(self.pose().0 + w.edge)), gz)
+        };
+        let length = hypot(goal.0 - own.0, goal.1 - own.1);
+        if length < 0.01 {
+            self.m[i].going_back = false;
+            return None; // at the edge of the area: it takes what is there
+        }
+        let step = length.min(w.speed * w.step);
+        let face = self.face(0).0;
+        self.m[i].spot = Some((own.0 + (goal.0 - own.0) * step / length - face, own.1 + (goal.1 - own.1) * step / length));
+        self.m[i].walking = true;
+        if step == length {
+            self.m[i].going_back = false;
+        }
+        Some(Self::thousandths((step / w.speed).max(0.05)))
+    }
+    /// D(str(round(x, 3)))
+    fn thousandths(x: f64) -> Dec {
+        let t = format!("{x:.3}");
+        let t = t.trim_end_matches('0');
+        Dec::parse(&if t.ends_with('.') { format!("{t}0") } else { t.into() }).expect("walk time")
+    }
+    /// Place of a front or back member now.
+    fn standing_at(&mut self, i: usize) -> (f64, f64) {
+        match self.m[i].away {
+            Some((p, end)) if self.now.lt(end) => p,
+            _ => self.own_place(i),
+        }
+    }
+    /// The rest of cast_place: members of the table leave for their target.
+    fn plan_move(&mut self, i: usize, kind: u8, ids: &[Id]) {
+        let Some(w) = self.walk() else { return };
+        self.m[i].away = None;
+        if let (20, Some(d), Some(&j)) = (kind, w.moves[i], ids.first()) {
+            if member(j).is_none() {
+                let key = self.key(j);
+                self.at(self.now.add(d.wait), P_MOVE, E::MoveOff(i, self.m[i].epoch, j, key));
+            }
+        }
+    }
+    fn move_off(&mut self, i: usize, epoch: u32, j: Id, key: &str) {
+        if self.m[i].epoch != epoch || !self.present(i) || !self.live.contains(&j) || &*self.key(j) != key {
+            return;
+        }
+        let d = self.walk().and_then(|w| w.moves[i]).expect("move");
+        let ((x, z), (tx, tz)) = (self.own_place(i), self.point(j));
+        let (dx, dz) = (tx - d.near - x, tz + d.side - z);
+        let or = |v: f64| if v != 0.0 { v } else { 1e-9 };
+        let (mut left, mut run) = (0.0, 0.0);
+        if d.speed != 0.0 {
+            left = 1f64.min(d.near / 2.0 / or(dx.abs())).min(d.side.abs() / 2.0 / or(dz.abs()));
+            run = hypot(dx, dz) * (1.0 - left) / d.speed;
+        }
+        let span = Dec::parse(&format!("{:.3}", run + d.stay)).expect("move time");
+        self.m[i].away = Some(((x + dx * (1.0 - left), z + dz * (1.0 - left)), self.now.add(span)));
+    }
+    /// What the hits of member i left on add n.
+    fn threat(&self, n: Id, i: usize) -> f64 {
+        let (v, t) = self.foe(n).heat.get(i).copied().unwrap_or_default();
+        (v - self.walk().map_or(0.0, |w| w.fall) * (self.nowf - t)).max(0.0)
+    }
+    /// Before every hit of a front or back member on an add.
+    fn anger(&mut self, x: &Cast, j: Id) {
+        let Some(w) = self.walk() else { return };
+        if j <= 0 || x.actor >= self.c.field {
+            return;
+        }
+        let gain = w.gain[match x.mode {
+            0 => usize::from(x.special),
+            20 => 2,
+            30 => 3,
+            _ => panic!("unsupported: threat of mode {}", x.mode),
+        }];
+        let row = (self.threat(j, x.actor) + gain, self.nowf);
+        let field = self.c.field;
+        let heat = &mut self.foe_mut(j).heat;
+        heat.resize(field, (0.0, 0.0));
+        heat[x.actor] = row;
+    }
+    fn hate(&mut self, n: Id, i: usize, x: f64, z: f64) -> f64 {
+        let (a, b) = self.standing_at(i);
+        let taunt = if self.c.common.foes.taunt && hypot(x - a, z - b) <= 10.0 { self.v(i, ix(602)) as f64 } else { 0.0 };
+        let mut near = 5.0 * (x - a).abs() + 7.5 * (z - b).abs();
+        if let Some(members) = self.c.common.aim.fly_hate.as_ref().filter(|_| self.foe_db[&self.foe(n).enemy].flies) {
+            let high = if members[i] { (15.0 * (x - a).abs() + 10.0 * (z - b).abs()).trunc() } else { 0.0 };
+            near = -near.trunc() - high;
+        }
+        self.threat(n, i).floor() - near + taunt
+    }
+    /// The member that add n goes for.
+    fn aimed(&mut self, n: Id) -> Option<usize> {
+        let (x, z) = self.point(n);
+        let mut best: Option<(f64, usize)> = None;
+        for i in 0..self.c.field {
+            if self.present(i) && self.can_strike(n, i) {
+                let hate = self.hate(n, i, x, z);
+                if best.is_none_or(|b| hate > b.0 + 1e-9) {
+                    best = Some((hate, i));
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+    fn aim(&mut self) {
+        let w = self.walk().expect("walk");
+        for (n, _) in self.adds.clone() {
+            self.aim_one(n, self.foe(n).uid);
+        }
+        self.at(self.now.add(w.every), P_MOVE, E::Aim);
+    }
+    fn aim_one(&mut self, n: Id, uid: u32) {
+        let w = self.walk().expect("walk");
+        if self.foes.get(n as usize).is_none_or(|e| e.as_ref().is_none_or(|e| e.uid != uid)) {
+            return;
+        }
+        {
+            let enemy = self.foe(n).enemy;
+            let (x, z) = self.point(n);
+            let into = self.outside(n, None);
+            let rise = self.rising(n);
+            if rise != 0.0 {
+                self.foe_mut(n).aim = Some([x, z, self.nowf, x, z, self.foe_db[&enemy].speed]);
+                if rise < w.every.f64() {
+                    self.at(self.now.add(Self::thousandths(rise + 0.0006)), P_MOVE, E::AimOne(n, uid));
+                }
+                return;
+            }
+            if into != 0.0 {
+                self.foe_mut(n).stroll = None; // the edge has moved past the place where it stood
+                let speed = self.c.common.aim.far.expect("far_adds").into;
+                self.foe_mut(n).aim = Some([x, z, self.nowf, self.edge(), z, speed]);
+                if into < w.every.f64() {
+                    // Inside before the next look.
+                    self.at(self.now.add(Self::thousandths(into + 0.0006)), P_MOVE, E::AimOne(n, uid));
+                }
+                return;
+            }
+            if self.resting(n) != 0.0 {
+                return; // land_flight moves it
+            }
+            let who = if enemy == self.soul || self.stays(n) { None } else { self.aimed(n) };
+            let mut goal = (x, z);
+            if let Some(i) = who {
+                let (a, b) = self.standing_at(i);
+                let [typ, reach, depth, low, high] = self.foe(n).body.attack;
+                let shot = self.far_shot(n);
+                let stop = match shot {
+                    Some((_, high, free)) => high - free,
+                    None if typ == 1.0 => (if reach != 0.0 { reach } else { high }) * 0.8,
+                    None => low.max(high * 0.8),
+                };
+                let (d, half) = (x - a, depth / 2.0);
+                if d.abs() > w.edge + stop {
+                    goal.0 = a + if d > 0.0 { w.edge + stop } else { -w.edge - stop };
+                }
+                if let (Some(shot), true) = (shot, d >= 0.0) {
+                    goal.0 = self.shot_goal(shot, x, a + w.edge);
+                }
+                if (z - b).abs() > half {
+                    goal.1 = b + if z > b { half } else { -half };
+                }
+            }
+            let now = self.nowf;
+            self.foe_mut(n).aim = Some([x, z, now, goal.0, goal.1, self.foe_db[&enemy].speed]);
+        }
+    }
+    /// Members inside the attack range of add n, the most hated one first.
+    fn in_reach(&mut self, n: Id) -> Vec<usize> {
+        let edge = self.walk().expect("walk").edge;
+        let (x, z) = self.point(n);
+        let [typ, reach, depth, _, high] = self.foe(n).body.attack;
+        let (near, far) = match self.far_shot(n) {
+            Some((low, high, _)) => (low - 1e-6, high),
+            None => (f64::NEG_INFINITY, if typ == 1.0 && reach != 0.0 { reach } else { high }),
+        };
+        let mut rows = vec![];
+        for i in 0..self.c.field {
+            if self.present(i) && self.can_strike(n, i) {
+                let (a, b) = self.standing_at(i);
+                let gap = (x - a).abs() - edge;
+                if gap <= far + 1e-6 && (z - b).abs() <= depth / 2.0 + 0.5 && gap >= near {
+                    rows.push((-self.hate(n, i, x, z), i));
+                }
+            }
+        }
+        rows.sort_by(|a, b| fcmp(&a.0, &b.0));
+        rows.into_iter().map(|r| r.1).collect()
+    }
     fn begin_actions(&mut self) {
+        if self.pat.is_some() && self.c.common.aim.far.is_some() {
+            self.at(self.now, P_EDGE, E::Edge);
+        }
+        self.begin_timers();
+        if self.walk().is_some() {
+            self.at(self.now, P_MOVE, E::Aim);
+        }
+    }
+    fn begin_timers(&mut self) {
         let c = self.c;
         // The interval timers start with the unit, so they run from scene entry.
         let origin = self.timer_origin;
@@ -2891,6 +5453,14 @@ impl<'c> Sim<'c> {
                 if !t.is_zero() {
                     self.at(left(t), P_AUTO, E::Normal(i, true));
                 }
+            }
+        }
+        if let Some(tab) = self.tab {
+            if let Some(x) = &tab.statue {
+                self.at(x.every, P_CLIP, E::Statue(0));
+            }
+            if let Some(x) = &tab.trap {
+                self.at(x.ready, P_CLIP, E::Trap(0));
             }
         }
     }
@@ -2931,6 +5501,7 @@ impl<'c> Sim<'c> {
         }
         if self.pat.is_some() {
             let ids = self.candidates();
+            let ids = self.reachable(ids, i, usize::from(self.cursor_special(i)));
             return self.ranked(ids, Order::Hate, i).cut(1);
         }
         self.live.cut(1)
@@ -2948,7 +5519,14 @@ impl<'c> Sim<'c> {
         let attempt = self.m[i].attempt[assist as usize];
         self.m[i].attempt[assist as usize] += 1;
         let path = if assist { "assist_special" } else { "normal" };
-        let targets = self.cast_targets(i);
+        let mut targets = self.cast_targets(i);
+        if c.common.aim.hate_first.is_some() && self.pat.is_some() && targets.first().is_some_and(|&j| member(j).is_none()) && self.present(i) {
+            let which = usize::from(self.cursor_special(i));
+            targets = self.most_hated(i, which);
+            if let Some(t) = targets.first().copied().and_then(|n| self.leader_away(i, which, n)) {
+                return self.at(self.now.add(t), P_NORMAL, E::Normal(i, assist));
+            }
+        }
         if !assist {
             self.m[i].waiter = false;
             if !targets.is_empty() && self.m[i].every.is_some() && self.present(i) {
@@ -2983,6 +5561,9 @@ impl<'c> Sim<'c> {
         self.m[i].emit[assist as usize] += 1;
         let context = if special { &a.special } else { &a.context };
         ev!(self, path, c.ids[i], "{attempt}|{execution}|{context}|{}", special as u8);
+        if !assist {
+            self.acted(i, false);
+        }
         if c.prof[i].gauge.is_some() {
             self.charge(i, Dec::int(1), context);
         }
@@ -2995,7 +5576,9 @@ impl<'c> Sim<'c> {
             self.notify(Topic::Critical, Who::M(i), &token, Note::default());
             self.cursor_notify(i, 2);
         }
+        let started = self.startable(i, usize::from(special), &targets);
         let cast = Rc::new(Cast {
+            started,
             attempt,
             special,
             critical,
@@ -3007,6 +5590,9 @@ impl<'c> Sim<'c> {
             self.at(self.now.add(op.off), P_CLIP, E::Clip(cast.clone(), op));
         }
         let end = self.now.add(if special { a.special_duration } else { a.duration });
+        if !assist {
+            self.m[i].doing = Some((u8::from(special), end)); // the actions of an assist never become the current one
+        }
         self.m[i].busy = end.add(a.wait);
         self.at(end, P_FINISH, E::NormalEnd(cast, assist));
     }
@@ -3051,7 +5637,7 @@ impl<'c> Sim<'c> {
             return;
         }
         let eff = self.stats(j).eff;
-        let value = base.muli((1000 + eff).max(0)).divi(1000);
+        let value = self.bonded(j, base.muli((1000 + eff).max(0)).divi(1000));
         self.m[j].gauge = self.m[j].gauge.add(value);
         ev!(self, "charge", self.c.ids[j], "{src}|{base}|{value}");
         if self.auto {
@@ -3082,25 +5668,91 @@ impl<'c> Sim<'c> {
         out
     }
     fn choose_targets(&mut self, x: &Cast, op: &Op, ev: &Ev) -> Ids {
+        let normal = x.mode == 0 && x.point.is_none() && x.actor < self.c.field && matches!(op.what, Do::Check(_));
+        if normal && self.walk().is_some() {
+            // The box of a normal attack lies at the own place. Nobody in it: the member has walked up, as without tab_walk.
+            let own = x.stand.unwrap_or_else(|| self.standing_at(x.actor));
+            let ids = self.choose_at(x, op, ev, Some(own));
+            if !ids.is_empty() {
+                return ids;
+            }
+            return self.choose_at(x, op, ev, None);
+        }
+        self.choose_at(x, op, ev, x.place.get())
+    }
+    /// clip_dispatch.allies_inside: those whose body meets the box. Centre: the ally or enemy it lands on or aims at, else the caster.
+    /// A caster without a place (an assist) reaches everybody.
+    fn allies_inside(&mut self, x: &Cast, own: &Option<HitBox>, ids: Ids, place: Option<(f64, f64)>) -> Ids {
+        let Some((h, anchor)) = own else { return ids };
+        if h[0] == 2.0 {
+            return ids;
+        }
+        let origin = if *anchor || x.point.is_some() {
+            let first = x.targets.borrow().first().map(|t| t.0);
+            match first.and_then(member) {
+                Some(i) => self.spot(i),
+                None => x.point,
+            }
+        } else {
+            match place {
+                Some(p) => Some(self.box_origin(x, p)),
+                None => self.spot(x.actor),
+            }
+        };
+        let Some(origin) = origin else { return ids };
+        ids.keep(|j| self.spot(member(j).unwrap()).is_none_or(|p| intersects(h, origin, p, (1.0, 1.0))))
+    }
+    /// standing_at, None for an assist.
+    fn spot(&mut self, i: usize) -> Option<(f64, f64)> {
+        self.c.caster[i].is_some().then(|| self.standing_at(i))
+    }
+    fn choose_at(&mut self, x: &Cast, op: &Op, ev: &Ev, place: Option<(f64, f64)>) -> Ids {
         let c = self.c;
         let t = &op.tgt;
         let mut ids = match t.mode {
             1 => return self.retain(&x.hits),
             3 => return self.retain(&x.targets),
             4 => return Ids::new(),
-            2 => self.retain(&x.hits),
+            2 if t.side == 3 || op.airy => self.retain(&x.hits),
+            2 => self.struck_by(self.retain(&x.hits), x.actor),
             _ if t.side == 3 => return Ids::one(mid(x.actor)),
-            _ if t.side == 1 => self.candidates(),
+            _ if t.side == 1 && &*op.kind == "cast" => {
+                // A search of its own looks through the list of the whole battle: no 10 m, new minions as at a hit.
+                let ids = if c.common.aim.search_all && self.pat.is_some() { self.hittable(self.live) } else { self.candidates() };
+                self.searched(ids, x.actor, action_of(x.mode))
+            }
+            _ if t.side == 1 => {
+                let ids = self.in_reach_of_hits();
+                let ids = self.struck_by(ids, x.actor);
+                if let Some(only) = &x.only {
+                    // In this frame of its flight the box meets these.
+                    let mut met = Ids::new();
+                    only.iter().filter(|e| self.holds(**e) && ids.contains(&e.0)).for_each(|e| met.push(e.0));
+                    return met;
+                }
+                ids
+            }
             _ => {
                 let mut a = Ids::new();
                 (0..c.n).for_each(|i| a.push(mid(i)));
-                a
+                if &*op.kind == "cast" {
+                    self.searched(a, x.actor, action_of(x.mode))
+                } else if op.airy {
+                    a
+                } else {
+                    self.struck_by(a, x.actor)
+                }
             }
         };
         if ids.is_empty() {
             return ids;
         }
-        if ids[0] < 0 {
+        // cut_first: search, order and count first, and only who is left is tested with the box.
+        let cut = c.common.aim.cut_first && self.pat.is_some() && matches!(op.what, Do::Check(_));
+        let ours = ids[0] < 0;
+        // A check that takes the most hated of all, in an action that began on the most hated one.
+        let asks = cut && x.started.is_some() && t.mode == 0 && t.side == 1 && t.count != 0 && t.order == Order::Hate;
+        if ours {
             let dead = matches!(op.what, Do::Revive(_));
             ids = ids.keep(|j| {
                 let i = member(j).unwrap();
@@ -3112,6 +5764,9 @@ impl<'c> Sim<'c> {
                     && t.element & (1 << p.element) != 0
                     && t.weapon & (1 << (p.weapon / 10 - 100)) != 0
             });
+            if let (Do::Check(own), 2, true, true, false) = (&op.what, t.side, c.common.aim.ally_box, self.pat.is_some(), cut) {
+                ids = self.allies_inside(x, own, ids, place);
+            }
             match t.order {
                 Order::Attack => ids = ids.by(|j| -self.attack_stat(member(j).unwrap()), |a, b| a.cmp(b)),
                 Order::LowRatio => ids = ids.by(|j| self.m[member(j).unwrap()].hp, |a, b| a.cmp(*b)),
@@ -3136,6 +5791,18 @@ impl<'c> Sim<'c> {
             if t.option == 2 {
                 ids = ids.keep(|j| !t.filter.iter().any(|k| self.foe(j).total(*k, self.now) != 0));
             }
+            if asks {
+                // ReadyActionCheckBase.CheckHetaCharacter: a swing begins only when the most hated one is within reach. Here it begins
+                // anyway, so who was out of reach then does not take the place of the others. A shot keeps what it flies at.
+                let mut able = self.begun(x);
+                if x.point.is_some() {
+                    self.retain(&x.targets).first().into_iter().for_each(|&j| able.push(j));
+                }
+                let near = ids.keep(|j| able.contains(&j));
+                if !near.is_empty() {
+                    ids = near;
+                }
+            }
             if let Do::Check(own) = &op.what {
                 if self.pat.is_none() {
                     if let (false, Some((h, anchor)), false) = (c.boss1, own, ids.is_empty()) {
@@ -3145,32 +5812,12 @@ impl<'c> Sim<'c> {
                             ids = ids.keep(|j| intersects(h, origin, self.point(j), (1.0, 1.0)));
                         }
                     }
-                } else {
-                    let k = match x.mode {
-                        20 => 2,
-                        30 => 3,
-                        _ => usize::from(x.special),
-                    };
-                    let (rule, reach) = &c.prof[x.actor].rules[k];
-                    if let (Some((h, _)), false) = (rule, ids.is_empty()) {
-                        let origin = match (x.point, x.place) {
-                            (Some(p), _) => p,
-                            (None, Some(p)) => self.box_origin(x, p),
-                            (None, None) => {
-                                let mut face = f64::INFINITY;
-                                for &j in ids.iter() {
-                                    face = face.min(self.face(j).0);
-                                }
-                                let back = x.actor >= c.nf && x.actor < c.field;
-                                let gap = 0.8 * (reach * if back { 2.0 } else { 1.0 }).min((h[1] + h[2] * 0.5).max(0.5));
-                                (face - gap, self.lane(x.actor))
-                            }
-                        };
-                        ids = ids.keep(|j| intersects(h, origin, self.point(j), self.size(j)));
-                    }
+                } else if !cut {
+                    ids = self.enemies_inside(x, own, ids, place, false, false);
                 }
             }
             if self.pat.is_some() && t.order != Order::Random {
+                // Near and Far: the x of the field, also in a projectile (MostBackSideComparer has no origin).
                 ids = self.ranked(ids, t.order, x.actor);
             }
         }
@@ -3185,6 +5832,69 @@ impl<'c> Sim<'c> {
         }
         if t.count != 0 {
             ids = ids.cut(t.count);
+        }
+        if let (true, Do::Check(own), false) = (cut, &op.what, ids.is_empty()) {
+            if !ours {
+                ids = self.enemies_inside(x, own, ids, place, true, asks);
+            } else if t.side == 2 && c.common.aim.ally_box {
+                ids = self.allies_inside(x, own, ids, place);
+            }
+        }
+        if t.side == 1 && c.common.aim.search_all && self.pat.is_some() && &*op.kind == "cast" {
+            ids = self.may_start(x.actor, x.mode, ids, t.order);
+        }
+        ids
+    }
+    /// ReadyActionCheckBase.CheckTargetSkillParameter: new minions are dropped, and for a skill who is out of its reach.
+    fn may_start(&mut self, i: usize, kind: u8, ids: Ids, order: Order) -> Ids {
+        let c = self.c;
+        let ids = self.grown(ids);
+        let Some(rule) = c.caster[i].as_ref().and_then(|w| w.range[0].as_ref()).filter(|r| kind == 20 && order != Order::Hate && r.kind != 0) else { return ids };
+        let window = self.reach_of(i, rule, 0.8);
+        let own = self.own_place(i);
+        self.within(ids, own, window)
+    }
+    /// clip_dispatch.enemies_inside: those of ids whose body meets the box of the clip. cut: ids are the ones that the search has left.
+    fn enemies_inside(&mut self, x: &Cast, own: &Option<HitBox>, mut ids: Ids, place: Option<(f64, f64)>, cut: bool, asks: bool) -> Ids {
+        let c = self.c;
+        let k = match x.mode {
+            20 => 2,
+            30 => 3,
+            _ => usize::from(x.special),
+        };
+        let (rule, reach) = &c.prof[x.actor].rules[k];
+        let (mut hit, mut first, mut centre) = (rule, rule, x.point);
+        if let (true, Some((_, anchor))) = (c.common.aim.clip_box, own) {
+            hit = own;
+            if first.is_none() {
+                first = own;
+            }
+            if *anchor && centre.is_none() {
+                // HitCheck.collisionTarget 1: at the target of the skill
+                if let Some(j) = self.aimed_at(x, &ids, asks) {
+                    if member(j).is_none() {
+                        centre = Some(self.point(j));
+                    }
+                }
+            }
+        }
+        if let (Some((h, _)), Some((f, _)), false) = (hit, first, ids.is_empty()) {
+            let origin = match (centre, place) {
+                (Some(p), _) => p,
+                (None, Some(p)) => self.box_origin(x, p),
+                (None, None) => {
+                    let mut face = f64::INFINITY;
+                    // Not known where it stands: so that it reaches the enemy that the action is aimed at.
+                    let aimed = if cut { self.aimed_at(x, &ids, asks).filter(|&j| member(j).is_none()).or(Some(ids[0])) } else { None };
+                    for &j in aimed.as_ref().map_or(&*ids, std::slice::from_ref) {
+                        face = face.min(self.face(j).0);
+                    }
+                    let back = x.actor >= c.nf && x.actor < c.field;
+                    let gap = 0.8 * (reach * if back { 2.0 } else { 1.0 }).min((f[1] + f[2] * 0.5).max(0.5));
+                    (face - gap, self.lane(x.actor))
+                }
+            };
+            ids = ids.keep(|j| intersects(h, origin, self.point(j), self.size(j)));
         }
         ids
     }
@@ -3300,6 +6010,9 @@ impl<'c> Sim<'c> {
                 Do::Status { k, base, dur } => {
                     let r = self.status(j, *k, *base, *dur, i, &op.tag.key_r, &ev);
                     ev!(self, "status", id, "{}|{}|{r}", self.logical(j), op.tag.owner);
+                    if *k == 1 && r == "applied" {
+                        self.scorch(j, i, &op.tag.owner_r, &ev);
+                    }
                 }
                 Do::Gauge(v) if c.prof[ally.unwrap()].gauge.is_some() => {
                     let g = c.prof[ally.unwrap()].gauge.unwrap();
@@ -3316,7 +6029,7 @@ impl<'c> Sim<'c> {
     fn fire_clip(&mut self, x: &Rc<Cast>, op: &'c Op, j: Option<Id>) {
         let c = self.c;
         let i = x.actor;
-        let Do::Fire { delay, time, amount, missing, count, spacing } = &op.what else { unreachable!() };
+        let Do::Fire { delay, time, amount, missing, count, spacing, fly } = &op.what else { unreachable!() };
         let step = if i >= c.nf && i < c.field { 3.0 } else { 1.0 };
         let (point, start) = match j {
             None => {
@@ -3330,47 +6043,124 @@ impl<'c> Sim<'c> {
                 None => (self.point(j), (0.0, 0.0)),
             },
         };
+        let late = if x.mode != 0 && c.common.aim.late_branch { op.late.as_ref().map(|l| self.decide_late(x, l)) } else { None };
+        let (snapshot, spent) = late.unwrap_or_else(|| (x.snapshot, x.spent.clone()));
         let stamp = j.map_or(vec![], |j| self.stamp(&[j]));
         let dest = j.map_or_else(|| missing.as_ref().unwrap().2.to_string(), |j| self.logical(j));
         let mut end_x = point.0;
         for shot in 0..*count {
             end_x += (shot as f64 - (count - 1) as f64 / 2.0) * spacing;
-            let travel =
+            let mut travel =
                 if *time { *amount } else { Dec::of_f64(hypot(end_x - start.0, point.1 - start.1)).div(*amount) };
-            let mut parent = String::with_capacity(x.parent.len() + op.tag.owner_r.len() + dest.len() + 12);
-            if x.parent.len() == 2 {
-                parent.push('(');
-            } else {
-                parent.push_str(&x.parent[..x.parent.len() - 1]);
-                parent.push_str(", ");
+            let impact = (end_x, point.1);
+            let mut swept: Option<(&Vec<usize>, Meets)> = None;
+            match fly {
+                Fly::Still if c.common.aim.flight => travel = Dec::ZERO,
+                Fly::Sweep { once, kids } if c.common.aim.flight && self.pat.is_some() => {
+                    let check = kids.iter().map(|&k| &op.kids[k]).find(|o| matches!(o.what, Do::Check(_))).expect("check of a flying box");
+                    let ahead = missing.as_ref().map(|m| (m.0, m.1));
+                    swept = self.sweep(x, check, *once, j.map(|_| impact), ahead, amount.f64()).map(|m| (kids, m));
+                }
+                _ => {}
             }
-            parent.push_str(&op.tag.owner_r);
-            parent.push_str(", ");
-            if *count == 1 {
-                parent.push_str(&dest);
-            } else {
-                parent.push('(');
-                parent.push_str(&dest);
-                parent.push_str(", ");
-                shot.w(&mut parent);
-                parent.push(')');
-            }
-            parent.push(')');
+            let token = if *count == 1 { dest.clone() } else { format!("({dest}, {shot})") };
+            let parent = x.below(&op.tag.owner_r, &token);
             let flight = Rc::new(Cast {
                 targets: RefCell::new(stamp.clone()),
                 hits: RefCell::new(stamp.clone()),
-                parent: parent.into(),
-                point: Some((end_x, point.1)),
+                parent,
+                point: Some(impact),
                 done: x.done.clone(),
-                spent: x.spent.clone(),
+                snapshot,
+                spent: spent.clone(),
+                roster: x.roster.clone(),
+                started: x.started.clone(),
+                place: x.place.clone(),
+                only: x.only.clone(),
                 ..**x
             });
             ev!(self, "fire", c.ids[i], "{}|{dest}|{}|{shot}", op.tag.owner, self.now.add(*delay).add(travel));
-            for child in &op.kids {
+            for (k, place, ids) in swept.iter().flat_map(|s| &s.1) {
+                let part = Rc::new(Cast {
+                    targets: RefCell::new(stamp.clone()),
+                    hits: RefCell::new(stamp.clone()),
+                    parent: x.below(&op.tag.owner_r, &format!("({token}, {k})")),
+                    point: Some(*place),
+                    only: Some(self.stamp(ids).into()),
+                    done: x.done.clone(),
+                    spent: spent.clone(),
+                    roster: x.roster.clone(),
+                    started: x.started.clone(),
+                    place: x.place.clone(),
+                    ..*flight
+                });
+                for &kid in swept.as_ref().unwrap().0 {
+                    x.done.pending.set(x.done.pending.get() + 1);
+                    self.queue_clip(delay.add(Dec::int(*k).divi(60)), E::Land(part.clone(), &op.kids[kid]));
+                }
+            }
+            for (n, child) in op.kids.iter().enumerate() {
+                if swept.as_ref().is_some_and(|s| s.0.contains(&n)) {
+                    continue;
+                }
                 x.done.pending.set(x.done.pending.get() + 1);
                 self.queue_clip(delay.add(travel).add(child.off), E::Land(flight.clone(), child));
             }
         }
+    }
+    /// clip_dispatch.sweep: whom the box meets first in which frame on the way from the member to dest (None: `ahead` of the member).
+    /// Enemies stand still meanwhile. None = no place of the member, it lands as a whole.
+    fn sweep(&mut self, x: &Cast, check: &Op, once: bool, dest: Option<(f64, f64)>, ahead: Option<(f64, f64)>, speed: f64) -> Option<Meets> {
+        let i = x.actor;
+        let start = x.place.get().or_else(|| self.c.caster[i].is_some().then(|| self.own_place(i)))?;
+        let Do::Check(Some((h, _))) = &check.what else { unreachable!() };
+        let dest = dest.unwrap_or_else(|| {
+            let m = ahead.unwrap();
+            (start.0 + m.0, start.1 + m.1)
+        });
+        let ids = self.in_reach_of_hits();
+        let ids = if check.airy { ids } else { self.struck_by(ids, i) };
+        let length = hypot(dest.0 - start.0, dest.1 - start.1);
+        let (mut seen, mut meets) = (vec![], vec![]);
+        for k in (check.off.f64() * 60.0 - 1e-6).ceil() as i64..=(length / speed * 60.0 - 1e-6).ceil() as i64 {
+            let part = if length != 0.0 { (k as f64 * speed / 60.0 / length).min(1.0) } else { 1.0 };
+            let place = (start.0 + (dest.0 - start.0) * part, start.1 + (dest.1 - start.1) * part);
+            let mut new = vec![];
+            for &n in ids.iter() {
+                if !seen.contains(&n) && intersects(h, place, self.point(n), self.size(n)) {
+                    new.push(n);
+                }
+            }
+            if !new.is_empty() {
+                seen.extend(&new);
+                meets.push((k, place, new));
+                if once {
+                    break;
+                }
+            }
+        }
+        Some(meets)
+    }
+    /// late_branch: the stacks count, and are paid, when the projectile is made (SkillEffectFire.Execute, before its delay).
+    fn decide_late(&mut self, x: &Cast, costs: &[(usize, i64)]) -> ([i64; NSTACK + 1], Vec<(usize, i64, bool)>) {
+        let (c, i) = (self.c, x.actor);
+        let snapshot = self.held(i);
+        let mut spent = x.spent.clone();
+        for &(k, n) in costs {
+            let ok = self.consume(i, k, n, &x.roster, &Ev::Skill(c.ids[i], x.mode, x.lane, x.attempt, Some((c.codes[k], n))));
+            match spent.iter_mut().find(|s| s.0 == k && s.1 == n) {
+                Some(s) => s.2 = ok,
+                None => spent.push((k, n, ok)),
+            }
+        }
+        (snapshot, spent)
+    }
+    /// The stacks of member i and code 170, as the branches of a skill read them.
+    fn held(&self, i: usize) -> [i64; NSTACK + 1] {
+        let mut out = [0; NSTACK + 1];
+        out[..NSTACK].copy_from_slice(&self.m[i].stacks);
+        out[NSTACK] = self.v(i, ix(170));
+        out
     }
     fn receive_projectile(&mut self, x: &Rc<Cast>, op: &'c Op) {
         let mode = (!matches!(op.what, Do::Mining)).then_some(op.tgt.mode);
@@ -3400,7 +6190,7 @@ impl<'c> Sim<'c> {
     fn bonus(&mut self, i: usize, j: Id, mode: u8) -> i64 {
         let now = self.now;
         let e = self.foe(j);
-        let mut b = self.v(i, ix(41)) - self.v(i, ix(42)) - self.v(i, ix(43)) - e.total(ix(52), now);
+        let mut b = self.outgoing(i, j) - self.v(i, ix(42)) - self.v(i, ix(43)) - e.total(ix(52), now);
         if e.any_until {
             const STATUS: [usize; 7] = [0, ix(3020), ix(3022), ix(3024), ix(3026), ix(3028), ix(3030)];
             for k in 1..7 {
@@ -3419,13 +6209,49 @@ impl<'c> Sim<'c> {
         }
         b
     }
-    /// Factor of a weak-element hit. bonus per mille.
-    fn weak(&self, j: Id, bonus: i64) -> f64 {
-        weak_factor_of(&self.c.weak, j, bonus)
+    /// Damage-dealt bonus of member i against enemy j.
+    fn outgoing(&self, i: usize, j: Id) -> i64 {
+        let mut value = self.v(i, ix(41));
+        let Some(tab) = self.tab else { return value };
+        let traits = if j == 0 { tab.traits } else { tab.adds[&self.foe(j).enemy].traits };
+        for &(who, code, slot, mask) in &self.c.filters {
+            if who == i && slot == 0 && traits & mask != 0 {
+                value = value.max(self.v(i, code));
+            }
+        }
+        // 星憧: back row against the boss, front row against the others.
+        if let (Some((cut, _)), true) = (tab.stars, self.m[i].raid.starred.gt(self.now)) {
+            if (i >= self.c.nf && i < self.c.field) == (j == 0) {
+                value -= cut;
+            }
+        }
+        value
+    }
+    /// Factors of the element: weak hit with its bonus per mille, what the resistance leaves.
+    fn matchup(&self, i: usize, j: Id, bonus: i64) -> (f64, f64) {
+        let Some(tab) = self.tab else {
+            return (weak_factor_of(!self.c.weak.is_empty() && self.c.weak[j as usize], bonus), 1.0);
+        };
+        let row = if j == 0 { &tab.element } else { &tab.adds[&self.foe(j).enemy].element };
+        let (weak, resist) = row[self.c.prof[i].element as usize - 1];
+        (weak_factor_of(weak, bonus), (1.0 - resist).clamp(0.0, 1.0))
+    }
+    /// DEF and void per mille of enemy j for a hit now, with what the boss gives itself.
+    fn guarded(&self, j: Id) -> (i64, i64) {
+        let (defence, void) = self.foe(j).at(if self.c.buffs { self.own_buffs(j) } else { 0 }, self.now);
+        // A petrified one: the highest of all sources counts, no sum.
+        (defence, if self.stoned(j) { void.max(1000) } else { void })
+    }
+    fn servant_cut(&self, j: Id) -> f64 {
+        if self.tab.is_some() { self.foe(j).total(ix(52), self.now) as f64 / 1000.0 } else { 0.0 }
+    }
+    fn cut(&self, j: Id) -> f64 {
+        if j == 0 { self.reduction } else { 0.0 }
     }
     fn deal_clip(&mut self, x: &Rc<Cast>, op: &'c Op, ev: &Ev, j: Id, split: Option<f64>) {
         let c = self.c;
         let i = x.actor;
+        self.anger(x, j);
         let (rate, drain) = match &op.what {
             Do::Linked { base, step, code } => {
                 assert!(x.mode == 0 || *code < NSTACK || *code == ix(170), "stack snapshot");
@@ -3449,14 +6275,14 @@ impl<'c> Sim<'c> {
             _ => unreachable!(),
         };
         let bonus = self.bonus(i, j, x.mode);
-        let (defense, void) = self.foe(j).at(c.defense, self.now);
+        let (defense, void) = self.guarded(j);
         let crit = if x.critical { self.stats(i).crit_damage as f64 / 1000.0 } else { 1.0 };
         let key = self.key(j);
         let roll = self.roll(c.ids[i], &op.tag.key_r, ev, &key, "damage");
-        let weak = self.weak(j, self.v(i, ix(202)) - self.v(i, ix(203)));
-        let bucket = 1.0 + bonus as f64 / 1000.0 + void as f64 / 1000.0;
+        let (weak, element) = self.matchup(i, j, self.v(i, ix(202)) - self.v(i, ix(203)));
+        let bucket = 1.0 + bonus as f64 / 1000.0 + void as f64 / 1000.0 - self.cut(j);
         let atk = self.attack_stat(i);
-        let value = damage(atk, defense, rate, crit, weak, bucket, roll);
+        let value = damage(atk, defense, rate, crit, weak, bucket, roll, element);
         ev!(self, "hit", c.ids[i], "{}|{key}|{}|{value}", op.tag.owner, F(rate));
         if drain != 0 {
             let points = fdiv(value * drain, 1000);
@@ -3483,6 +6309,12 @@ impl<'c> Sim<'c> {
     }
     fn heal_clip(&mut self, i: usize, j: usize, value: i64, owner: &str, ev: &Ev, ability: bool) {
         let c = self.c;
+        if self.peace && c.buffs && self.member_hits && !self.measure {
+            return;
+        }
+        if value > 0 && self.m[j].raid.hunger > 0 {
+            self.m[j].raid.hunger -= 1;
+        }
         let old = self.m[j].hp;
         let hp = self.stats(j).hp;
         let new = old.add(Dec::int(value).muli(1000).divi(hp)).min(D1000);
@@ -3515,11 +6347,11 @@ impl<'c> Sim<'c> {
             2 => (h.fixed as f64, h.fixed as f64),
             _ => {
                 let p = &c.prof[i];
-                let power = fdiv(
-                    (c.party[i][0] + self.v(i, ix(12)) - self.v(i, ix(13))) * (1000 + self.v(i, ix(110)) - self.v(i, ix(111))),
-                    1000,
-                )
-                .max(1) as f64;
+                let mut up = self.v(i, ix(110)) - self.v(i, ix(111));
+                if c.common.heal_atk {
+                    up += self.v(i, ix(10)) + self.v(i, ix(14)) - self.v(i, ix(11)) + c.common.crest * self.m[i].stacks[IMPACT];
+                }
+                let power = fdiv((self.party[i][0] + self.v(i, ix(12)) - self.v(i, ix(13))) * (1000 + up), 1000).max(1) as f64;
                 let crit = if critical { self.stats(i).crit_damage as f64 / 1000.0 } else { 1.0 };
                 let elemental = if p.element != 0 && p.element == c.prof[j].element { 1.1 } else { 1.0 };
                 let u = self.priority(c.ids[i], &tag.key_r, ev, c.ids[j], "heal");
@@ -3539,11 +6371,15 @@ impl<'c> Sim<'c> {
     }
     fn apply_buff(&mut self, i: usize, tag: &Tag, b: &Buff, ev: &Ev, j: Id, effect: Option<i64>) {
         let c = self.c;
+        if b.code == ix(602) && !c.common.foes.taunt {
+            return;
+        }
         let Some(m) = member(j) else {
             if c.flags[b.code].strategy == 0 || b.dur.is_zero() {
                 return; // reported as an issue by the reference
             }
-            let (r, _) = self.debuff(j, b.code, b.v, b.dur, c.ids[i], &tag.key_r, ev, false);
+            let more = if b.code == ix(1064) && c.common.foes.loss { self.v(i, ix(1065)) } else { 0 };
+            let (r, _) = self.debuff(j, b.code, b.v + more, b.dur, c.ids[i], &tag.key_r, ev, false);
             ev!(self, "debuff", c.ids[i], "{}|{}|{r}", self.logical(j), tag.owner);
             return;
         };
@@ -3583,6 +6419,10 @@ impl<'c> Sim<'c> {
         }
     }
     fn put_timed(&mut self, k: TKey, v: i64, end: Dec, once: bool) {
+        // A projectile of a fallen member still lands. Its buff on the member would be there after a revival.
+        if self.tab.is_some() && k.j < self.c.field && self.m[k.j].hp.is_zero() {
+            return;
+        }
         let list = &mut self.m[k.j].timed;
         match list.iter_mut().find(|t| t.k == k) {
             Some(t) => {
@@ -3692,12 +6532,13 @@ impl<'c> Sim<'c> {
         self.notify(Topic::OtherAllyActivateActionSkill, who, &ev, Note { value: Num::I(kind as i64), ..Note::default() });
         if crit {
             self.notify(Topic::Critical, who, &ev, Note::default());
+            self.cursor_notify(i, 2);
         }
-        let mut snapshot = [0; NSTACK + 1];
-        snapshot[..NSTACK].copy_from_slice(&self.m[i].stacks);
-        snapshot[NSTACK] = self.v(i, ix(170));
+        let snapshot = self.held(i);
         let mut spent: Vec<(usize, i64, bool)> = vec![];
-        for &(k, n) in &plan.costs {
+        let late = |cost: &(usize, i64)| c.common.aim.late_branch && plan.roots.iter().filter_map(|o| o.late.as_ref()).any(|l| l.contains(cost));
+        let waits = plan.costs.iter().any(late);
+        for &(k, n) in plan.costs.iter().filter(|c| !late(c)) {
             let ok = self.consume(i, k, n, roster, &Ev::Skill(id, kind, lane, attempt, Some((c.codes[k], n))));
             match spent.iter_mut().find(|s| s.0 == k && s.1 == n) {
                 Some(s) => s.2 = ok,
@@ -3712,19 +6553,27 @@ impl<'c> Sim<'c> {
             lane,
             snapshot,
             spent,
+            roster: if waits { roster.into() } else { Rc::from([]) },
             ..Cast::plain(i)
         };
         let mut ids = match &plan.search {
-            Some(op) => self.choose_targets(&x, op, &ev),
+            Some(op) => {
+                let ids = self.choose_targets(&x, op, &ev);
+                // ChainSkillSequence.PreExecuteSkill: nobody by the condition of the chain.
+                let other = ids.is_empty() && kind == 30 && self.pat.is_some() && (c.common.aim.aerial.is_some() || c.common.aim.search_all);
+                if other { self.newest(i).map_or(ids, Ids::one) } else { ids }
+            }
             None => {
                 let ids = self.candidates();
+                let ids = self.reachable(ids, i, action_of(kind));
                 if self.pat.is_some() { self.ranked(ids, Order::Hate, i) } else { ids }.cut(1)
             }
         };
         let mut moved = String::new();
         if self.pat.is_some() && c.place[usize::from(kind == 30)] {
             let (place, target) = self.cast_place(i, kind, &ids);
-            x.place = place;
+            self.plan_move(i, kind, &ids);
+            x.place.set(place);
             if let Some(j) = target {
                 ids = Ids::one(j);
             }
@@ -3734,12 +6583,23 @@ impl<'c> Sim<'c> {
             }
         }
         *x.targets.borrow_mut() = self.stamp(&ids);
+        if kind == 20 && plan.search.is_none() && c.caster[i].as_ref().is_some_and(|w| w.hates) {
+            x.started = self.startable(i, 2, &ids);
+        }
+        let length = plan.prep.add(plan.body);
+        if self.local.is_some() {
+            self.m[i].chain_until = Some(self.anim.add(length));
+        } else {
+            self.m[i].doing = Some((action_of(kind) as u8, self.now.add(length)));
+        }
         let x = Rc::new(x);
         ev!(self, action, id, "{attempt}|{}|{:?}|{}|{}{}", LANE[lane as usize], self.names(&ids), self.anim, plan.context, moved);
+        self.acted(i, kind == 30);
         if kind == 20 {
             self.reset_combo(i);
             let until = self.now.add(plan.prep).add(plan.body);
             self.m[i].action_until = until;
+            self.cast_guard(i, until);
             self.m[i].busy = until.add(c.prof[i].plan.wait);
         }
         for op in &plan.roots {
@@ -3747,12 +6607,18 @@ impl<'c> Sim<'c> {
         }
         self.queue_clip(plan.prep.add(plan.body), E::SkillEnd(x));
     }
+    /// The last enemy of the list that the chain of i reaches, not the nearest one.
+    fn newest(&self, i: usize) -> Option<Id> {
+        let last = self.adds.iter().rev().map(|a| a.0)
+            .find(|&j| self.live.contains(&j) && self.foe(j).flags & 1 == 0 && !(self.c.common.aim.newborn && self.foe(j).fresh) && self.reaches_up(i, 3, j));
+        last.or_else(|| self.live.contains(&0).then_some(0))
+    }
     /// fc_place.py. Where the caster stands, and the enemy it jumps to instead of its targets.
     fn cast_place(&mut self, i: usize, kind: u8, ids: &[Id]) -> (Option<(f64, f64)>, Option<Id>) {
         let c = self.c;
         let Some(who) = &c.caster[i] else { return (None, None) };
         let Some(rule) = &who.range[usize::from(kind == 30)] else { return (None, None) };
-        let own = (self.face(0).0 - who.stand, self.lane(i));
+        let own = self.own_place(i);
         if who.centred {
             let at = match ids.first() {
                 Some(&j) if member(j).is_none() => self.point(j),
@@ -3763,9 +6629,7 @@ impl<'c> Sim<'c> {
         if kind == 20 || ids.is_empty() || ids.iter().any(|&j| member(j).is_some() || self.in_range(i, rule, own, j)) {
             return (Some(own), None);
         }
-        // The last enemy of the list, not the nearest one.
-        let last = self.adds.iter().rev().map(|a| a.0).find(|&j| self.live.contains(&j) && self.foe(j).flags & 1 == 0);
-        let Some(j) = last.or_else(|| self.live.contains(&0).then_some(0)) else { return (Some(own), None) };
+        let Some(j) = self.newest(i) else { return (Some(own), None) };
         let gap = 0.8 * if rule.kind == 1 { rule.far } else { rule.high };
         let x = self.face(j).0;
         let x = if x > own.0 { x - gap } else { x + gap };
@@ -3784,7 +6648,16 @@ impl<'c> Sim<'c> {
         near * scale - 1e-8 <= d && d <= end + 1e-8 && (j == 0 || (self.point(j).1 - own.1).abs() <= rule.depth / 2.0 + 1e-8)
     }
     /// Where the box of a placed cast lies: at the caster, or at the target as long as it is there.
-    fn box_origin(&mut self, x: &Cast, place: (f64, f64)) -> (f64, f64) {
+    fn box_origin(&mut self, x: &Cast, mut place: (f64, f64)) -> (f64, f64) {
+        if self.walk().is_some() {
+            if x.mode == 0 {
+                return place;
+            }
+            if x.mode == 20 && self.m[x.actor].away.is_some_and(|a| self.now.lt(a.1)) {
+                place = self.standing_at(x.actor);
+                x.place.set(Some(place)); // it stays there on this cast
+            }
+        }
         if self.c.caster[x.actor].as_ref().is_some_and(|w| w.centred) {
             if let Some(&j) = self.retain(&x.targets).first() {
                 return self.point(j);
@@ -3818,11 +6691,15 @@ impl<'c> Sim<'c> {
     /// No orb starts while the gauge is full. Otherwise its value is added when it arrives.
     fn mana_orb(&mut self, v: Dec, who: i64, src: &'c str) {
         if self.c.orb_delay.is_zero() {
-            self.mana_delta(v, who, src);
+            self.exec(E::Orb(v, who, src));
         } else if self.mana.lt(D10) {
             self.at(self.now.add(self.c.orb_delay), P_CLOCK, E::Orb(v, who, src));
         } else {
-            ev!(self, "orb_blocked", who, "{v}|{src}");
+            if who == CLOCK {
+                ev!(self, "orb_blocked", "clock", "{v}|{src}");
+            } else {
+                ev!(self, "orb_blocked", who, "{v}|{src}");
+            }
         }
     }
     /// The only entry for income. Miasma halves drops from level 1, natural mana from 2, everything from 3.
@@ -3889,6 +6766,13 @@ impl<'c> Sim<'c> {
             self.at(self.now.max(self.m[i].busy), P_READY, E::Ready(i));
         }
     }
+    /// A ready skill asks for an enemy again, one look at a time.
+    fn look_later(&mut self, i: usize, wait: Dec) {
+        if self.m[i].waiting.le(self.now) {
+            self.m[i].waiting = self.now.add(wait);
+            self.at(self.m[i].waiting, P_READY, E::Ready(i));
+        }
+    }
     fn ready_skill(&mut self, i: usize) {
         if !self.full(i) || !self.eligible(i, 20) || self.live.is_empty() {
             return;
@@ -3906,6 +6790,19 @@ impl<'c> Sim<'c> {
                 return;
             }
             self.m[i].follower = false;
+        }
+        let wants = |s: &Self| s.c.prof[i].skill[0].as_ref().unwrap().wants;
+        if self.pat.is_some() && self.nobody(i) {
+            // Nobody that can be chosen: the skill stays ready.
+            return self.look_later(i, Dec::new(5, -1));
+        }
+        if self.pat.is_some() && self.c.common.aim.hate_first.is_some() && i < self.c.field && wants(self) && self.c.prof[i].skill[0].as_ref().unwrap().search.is_none() {
+            if self.m[i].waiting.gt(self.now) {
+                return;
+            }
+            if let Some(t) = self.most_hated(i, 2).first().copied().and_then(|n| self.leader_away(i, 2, n)) {
+                return self.look_later(i, t);
+            }
         }
         self.m[i].gauge = Dec::ZERO;
         self.launch(i, 20, 2, &[]);
@@ -3925,18 +6822,39 @@ impl<'c> Sim<'c> {
     }
     fn poll_chain(&mut self) {
         let c = self.c;
-        if self.live.is_empty() || self.now.lt(self.cooldown) || self.now.eq(c.limit) && !c.press_at_end {
+        if let Some(tab) = self.tab.filter(|t| !matches!(t.hand, Hand::Card)) {
+            let auto = matches!(tab.hand, Hand::Auto);
+            // One crystal at a time, as soon as it can be paid: the barrier, the assault and line 3.
+            if self.t.barrier != 0 || self.phase >= ASSAULT {
+                if !self.grown(self.live).is_empty()
+                    && self.cooldown.le(self.now)
+                    && self.now.lt(c.limit)
+                    && !(!auto && self.front_due != 0 && self.press(0, true))
+                {
+                    self.press(1, true);
+                }
+                return;
+            }
+            if let Hand::Save(part, full) = tab.hand {
+                if self.phase == 2 && self.foe(0).hp as i64 * 1000 <= tab.line * part && self.mana.lt(Dec::int(full)) {
+                    return;
+                }
+            }
+        }
+        let known = self.grown(self.live);
+        if known.is_empty() || self.now.lt(self.cooldown) || self.now.eq(c.limit) && !c.press_at_end {
             return;
         }
-        let front = if c.idle { self.live.len() >= 3 && c.wind_auto } else { self.front_due != 0 && !self.second };
+        let front = if c.idle { known.len() >= 3 && c.wind_auto } else { self.front_due != 0 && !self.second };
         let back = self.second || c.tap || self.mana.ge(c.gems[1].as_ref().unwrap().mana_min);
         for lane in if c.idle && !c.front_first { [1, 0] } else { [0, 1] } {
-            if [front, back][lane] && self.press(lane) {
+            if [front, back][lane] && self.press(lane, !c.idle) {
                 break;
             }
         }
     }
-    fn press(&mut self, lane: usize) -> bool {
+    /// player: does not wait for members in motion. AUTO does, and it looks at the positioning windows.
+    fn press(&mut self, lane: usize, player: bool) -> bool {
         let c = self.c;
         let Some(gem) = &c.gems[lane] else { return false };
         const FREE: usize = ix(20000001);
@@ -3957,9 +6875,9 @@ impl<'c> Sim<'c> {
         let now = self.now;
         let within = |a: &[(usize, Dec, Dec)], i: usize| a.iter().any(|w| w.0 == i && w.1.le(now) && now.lt(w.2));
         let moving = |s: &Self, i: usize| {
-            s.present(i) && s.m[i].action_until.gt(now) || c.idle && within(&c.positioning, i)
+            s.present(i) && s.m[i].action_until.gt(now) || !player && within(&c.positioning, i)
         };
-        if (c.block == 1 || c.block == 0 && c.idle) && order.iter().any(|&i| moving(self, i)) {
+        if (c.block == 1 || c.block == 0 && !player) && order.iter().any(|&i| moving(self, i)) {
             return false;
         }
         let ids: Vec<usize> = order
@@ -4002,6 +6920,9 @@ impl<'c> Sim<'c> {
             Note { roster: &ids, ..Note::default() },
         );
         let names: Vec<i64> = ids.iter().map(|&i| c.ids[i]).collect();
+        if self.kind == GOSPEL && c.buffs {
+            self.chains.push((key.clone(), ids.clone()));
+        }
         ev!(self, "press", LANE[lane], "{cost}|{rank}|{names:?}|{count}");
         if lane == 1 {
             self.presses.push((count as i64, names));
@@ -4036,6 +6957,8 @@ impl<'c> Sim<'c> {
             }
             let tail = Dec::ZERO.max(end.sub(finish));
             self.m[i].tail = now.add(tail);
+            self.m[i].doing = (!tail.is_zero()).then(|| (3, now.add(tail)));
+            self.cast_guard(i, now.add(tail));
             self.m[i].busy = self.m[i].busy.max(self.m[i].tail);
             ev!(self, "chain_flow", c.ids[i], "{end}|{finish}|{tail}");
         }
@@ -4069,7 +6992,14 @@ impl<'c> Sim<'c> {
         true
     }
     fn chain_done(&mut self, lane: u8, key: &str) {
+        self.settle();
         ev!(self, "fc_end", LANE[lane as usize], "{key}");
+        if let Some(at) = self.chains.iter().position(|x| &*x.0 == key) {
+            for j in self.chains.remove(at).1 {
+                let lv = &mut self.m[j].raid.gospel;
+                *lv = (*lv - 1).max(0);
+            }
+        }
         self.notify(Topic::ActivateForceChain, Who::Lane(lane), &Ev::Text(key), Note::default());
         for i in 0..self.c.n {
             if self.c.prof[i].gauge.is_some() {
@@ -4078,14 +7008,14 @@ impl<'c> Sim<'c> {
         }
     }
     fn wind_append(&mut self, key: &str, atk: i64) {
-        let live = self.live;
+        let live = self.hittable(self.live);
         for &j in live.iter() {
             if self.foe(j).flags & 1 != 0 {
                 continue;
             }
             let target = self.key(j);
             let roll = self.roll("'열풍'", key, &Ev::Text("'append'"), &target, "rank");
-            let value = crystal_damage(atk, self.foe(j).at(self.c.defense, self.now).0, 1.25, roll);
+            let value = crystal_damage(atk, self.guarded(j).0, 1.25, roll);
             ev!(self, "crystal_strike", "열풍", "{value}|{target}");
             self.credit_clip(j, value, None, None);
         }
@@ -4105,7 +7035,7 @@ impl<'c> Sim<'c> {
     }
     fn crystal_strike(&mut self, gem: &Gem, rank: i64, key: &str, n: i64) {
         let (base, step) = gem.rank.unwrap();
-        let live = self.live;
+        let live = self.hittable(self.live);
         let mut text = String::new();
         n.w(&mut text);
         for &j in live.iter() {
@@ -4114,7 +7044,7 @@ impl<'c> Sim<'c> {
             }
             let target = self.key(j);
             let roll = self.roll(gem.name_r.as_str(), key, &Ev::Text(&text), &target, "rank");
-            let value = crystal_damage(base + step * rank, self.foe(j).at(self.c.defense, self.now).0, gem.hits[n as usize], roll);
+            let value = crystal_damage(base + step * rank, self.guarded(j).0, gem.hits[n as usize], roll);
             ev!(self, "crystal_strike", gem.name, "{value}|{target}");
             self.credit_clip(j, value, None, None);
         }
@@ -4122,7 +7052,7 @@ impl<'c> Sim<'c> {
     fn crystal_buff(&mut self, gem: &Gem, key: &str, count: usize) {
         let rate = gem.rates[count];
         let ruin = gem.name == "붕괴";
-        let live = self.live;
+        let live = self.hittable(self.live);
         let hit = live.keep(|j| {
             self.debuff(j, gem.debuff, rate, gem.seconds, gem.name_r.as_str(), &gem.name_r, &Ev::Text(key), ruin).0 == "applied"
         });
@@ -4133,18 +7063,33 @@ impl<'c> Sim<'c> {
         let i = x.actor;
         match &op.what {
             Do::Revive(hp) => self.revive(member(j).expect("revive target"), *hp, Dec::ZERO, ev, false),
-            Do::Cleanse => {} // only external inputs and boss states (db_boss_buffs) put ailments on members
+            Do::Cleanse(kind) => {
+                // Only boss states put ailments on members.
+                if let Some(j) = member(j) {
+                    let r = &mut self.m[j].raid;
+                    let held = r.ail & 1 << 4;
+                    if *kind == 0 {
+                        (r.until, r.ail) = Default::default();
+                    } else {
+                        r.until[*kind as usize] = Dec::ZERO;
+                        r.ail &= !(1 << kind);
+                    }
+                    if held != 0 && r.ail & held == 0 && self.tab.is_some() {
+                        self.release(j);
+                    }
+                }
+            }
             Do::Cancel(code) => self.cancel_code(member(j).expect("unsupported: cancel on an enemy"), *code),
             Do::Dot { code, v, span, period } => {
                 let (r, token) = self.debuff(j, *code, *v, *span, c.ids[i], &op.tag.key_r, ev, false);
                 let key = self.key(j);
                 ev!(self, "debuff", c.ids[i], "{key}|{}|{r}", op.tag.owner);
                 if r == "applied" {
-                    let (defense, void) = self.foe(j).at(c.defense, self.now);
-                    let b = self.v(i, ix(41)) - self.v(i, ix(42)) - self.foe(j).total(ix(52), self.now);
+                    let (defense, void) = self.guarded(j);
+                    let b = self.outgoing(i, j) - self.v(i, ix(42)) - self.foe(j).total(ix(52), self.now);
                     let bucket = 1.0 + b as f64 / 1000.0 + void as f64 / 1000.0;
                     let atk = self.attack_stat(i);
-                    let value = damage(atk, defense, *v as f64 / 1000.0, 1.0, 1.0, bucket, 1.0);
+                    let value = damage(atk, defense, *v as f64 / 1000.0, 1.0, 1.0, bucket, 1.0, 1.0);
                     let d = DotTick {
                         actor: i,
                         op,
@@ -4184,6 +7129,7 @@ impl<'c> Sim<'c> {
         if e.flags & 1 == 0 {
             let Do::Dot { v, .. } = &d.op.what else { unreachable!() };
             ev!(self, "hit", self.c.ids[d.actor], "{}|{}|{}|{}", d.op.tag.owner, self.foe(d.j).key, F(*v as f64 / 1000.0), d.value);
+            self.scorching = self.c.common.burn.is_some();
             self.credit_clip(d.j, d.value, Some(d.actor), Some(&Ev::Text(&d.ev)));
         }
         let next = now.add(d.period);
@@ -4573,7 +7519,9 @@ impl<'c> Sim<'c> {
     }
     fn leave(&mut self, i: usize) {
         self.m[i].latest = 0;
-        self.end_servant(i, None);
+        if !self.outlives(i) {
+            self.end_servant(i, None);
+        }
         let nc = self.nc;
         let now = self.now;
         let m = &mut self.m[i];
@@ -4583,19 +7531,27 @@ impl<'c> Sim<'c> {
         m.busy = now;
         m.action_until = now;
         m.tail = now;
+        m.immune = Dec::ZERO;
         m.stacks = [0; NSTACK];
         for k in 0..nc {
             self.merge(i, k);
         }
         self.refresh();
         self.cursor_reset(i);
-        if self.raid.is_some() {
+        // Tokens and action numbers go on, everything else ends with the member.
+        let r = &mut self.m[i].raid;
+        *r = Hurt { hunger_token: r.hunger_token, hungers: r.hungers, burn_token: r.burn_token, acts: r.acts, ..Hurt::default() };
+        if self.raid.is_some() && self.member_hits {
             self.at(self.now, P_ENTRY, E::Lost);
+        }
+        if self.tab.is_some() && i < self.c.field {
+            self.t.fallen.push((i, self.now, self.phase));
         }
     }
     /// Front and back count, not the assists. The fight ends at once.
     fn check_defeat(&mut self) {
         if !self.measure && self.m[..self.c.field].iter().all(|m| m.hp.is_zero()) {
+            self.t.lost = Some(self.now);
             note!(self, "defeat", "");
             self.q.clear();
         }
@@ -4622,7 +7578,9 @@ impl<'c> Sim<'c> {
         if self.m[i].epoch != epoch || !self.present(i) {
             return;
         }
-        let ids = self.candidates();
+        // An extra hit looks for its own target: a hit check, not a choice.
+        let ids = self.in_reach_of_hits();
+        let ids = self.struck_by(ids, i);
         if ids.is_empty() {
             return;
         }
@@ -4657,13 +7615,13 @@ impl<'c> Sim<'c> {
                 continue;
             }
             let bonus = self.bonus(i, j, 99);
-            let (defense, void) = self.foe(j).at(c.defense, self.now);
-            let bucket = 1.0 + bonus as f64 / 1000.0 + void as f64 / 1000.0;
+            let (defense, void) = self.guarded(j);
+            let bucket = 1.0 + bonus as f64 / 1000.0 + void as f64 / 1000.0 - self.cut(j);
             let target = self.key(j);
             let roll = self.roll(c.ids[i], key, &event, &target, "roll");
             let atk = self.attack_stat(i);
-            let weak = self.weak(j, self.v(i, ix(202)) - self.v(i, ix(203)));
-            let value = damage(atk, defense, a.rate, 1.0, weak, bucket, roll);
+            let (weak, element) = self.matchup(i, j, self.v(i, ix(202)) - self.v(i, ix(203)));
+            let value = damage(atk, defense, a.rate, 1.0, weak, bucket, roll, element);
             ev!(self, "gear_hit", c.ids[i], "{target}|{value}|{}", F(a.rate));
             self.credit_clip(j, value, Some(i), Some(&Ev::Gear(key, ev, &target)));
         }
@@ -4674,7 +7632,7 @@ impl<'c> Sim<'c> {
     fn summon_clip(&mut self, x: &Cast, op: &'c Op, s: &'c SummonSpec) {
         let c = self.c;
         let i = x.actor;
-        if !self.present(i) || self.m[i].epoch != x.epoch {
+        if s.mirror && !c.common.foes.statue || !self.present(i) || self.m[i].epoch != x.epoch {
             return;
         }
         self.end_servant(i, None);
@@ -4691,7 +7649,13 @@ impl<'c> Sim<'c> {
         self.uid += 1;
         let text: Rc<str> = format!("({}, {}, {n})", c.ids[i], op.tag.owner_r).into();
         let end = self.now.add(s.life);
-        let serial = Rc::new(Serial { uid: self.uid, text: text.clone(), spec: s, end });
+        // The cannon stands where the caster stood, 2 m further on. An assist has no place: before the boss, as without the rule.
+        let site = if (c.common.aim.flight && s.shot.is_some() || c.common.aim.servants && s.mirror) && self.pat.is_some() {
+            x.place.get().or_else(|| c.caster[i].is_some().then(|| self.own_place(i))).map(|p| if s.mirror { p } else { (p.0 + s.off.0, p.1 + s.off.1) })
+        } else {
+            None
+        };
+        let serial = Rc::new(Serial { uid: self.uid, text: text.clone(), spec: s, end, site, place: x.point.map(|p| (p.0 + s.off.0 + s.aim.0, p.1 + s.off.1 + s.aim.1)) });
         self.m[i].servant = Some(serial.clone());
         self.m[i].cur.summoned = true;
         self.cursor_choose(i);
@@ -4702,12 +7666,18 @@ impl<'c> Sim<'c> {
         self.at(end, P_END, E::ServantEnd(i, serial.uid));
         if let Some(h) = &s.hits {
             self.at(self.now.add(h.1), P_CLIP, E::ServantHit(i, serial, 0));
+        } else if s.mirror {
+            self.at(self.now.add(c.prof[i].plan.interval.expect("interval")), P_CLIP, E::StatueStart(i, serial, 0));
         } else if let Some(h) = &s.shot {
             self.at(self.now.add(h.0), P_CLIP, E::ServantFire(i, serial, pos, 0));
         }
     }
+    /// Cannon and plant stay for their time when their caster falls, the statue goes.
+    fn outlives(&self, i: usize) -> bool {
+        self.c.common.aim.servants && self.m[i].servant.as_ref().is_some_and(|s| !s.spec.mirror)
+    }
     fn serves(&self, i: usize, s: &Serial) -> bool {
-        self.m[i].servant.as_ref().is_some_and(|x| x.uid == s.uid) && self.present(i)
+        self.m[i].servant.as_ref().is_some_and(|x| x.uid == s.uid) && (self.present(i) || self.outlives(i))
     }
     fn servant_fire(&mut self, i: usize, s: Rc<Serial<'c>>, mut pos: (f64, f64), shot: i64) {
         if !self.serves(i, &s) {
@@ -4715,15 +7685,21 @@ impl<'c> Sim<'c> {
         }
         let (_, step, speed, delay, _) = s.spec.shot.as_ref().unwrap();
         if self.pat.is_some() {
-            pos.0 = self.face(0).0 - 4.0 + s.spec.off.0;
+            pos = s.site.unwrap_or((self.face(0).0 - 4.0 + s.spec.off.0, pos.1));
         }
         let ids = self.reached(&self.c.ctx.scan, pos);
+        let touch = self.c.common.aim.flight && self.pat.is_some();
+        let ids = if touch { ids.keep(|j| !self.in_the_air(j)) } else { ids };
         if !ids.is_empty() {
+            let near = touch.then(|| self.ranked(ids, Order::Near, i)[0]);
+            if touch {
+                pos.0 += MUZZLE;
+            }
             let far = |s: &mut Self, j: Id| {
                 let p = s.point(j);
                 hypot(p.0 - pos.0, p.1 - pos.1)
             };
-            let j = ids.by(|j| far(self, j), fcmp)[0];
+            let j = near.unwrap_or_else(|| ids.by(|j| far(self, j), fcmp)[0]);
             let start = self.now.add(*delay);
             let arrival = start.add(Dec::of_f64(far(self, j)).div(*speed));
             ev!(self, "servant_fire", self.c.ids[i], "{shot}|{}|{arrival}", self.foe(j).key);
@@ -4738,7 +7714,7 @@ impl<'c> Sim<'c> {
     }
     /// Enemies inside a servant box.
     fn reached(&mut self, h: &[f64; 4], origin: (f64, f64)) -> Ids {
-        let ids = self.candidates();
+        let ids = self.in_reach_of_hits(); // a hit check, not a choice
         ids.keep(|j| {
             let size = if self.pat.is_some() { self.size(j) } else { (1.0, 1.0) };
             intersects(h, origin, self.point(j), size)
@@ -4750,24 +7726,27 @@ impl<'c> Sim<'c> {
         let span = x.arrival.sub(x.start);
         let part = if x.arrival.gt(x.start) { self.now.sub(x.start).div(span).f64() } else { 1.0 };
         let point = (x.pos.0 + (x.dest.0 - x.pos.0) * part, x.pos.1 + (x.dest.1 - x.pos.1) * part);
+        // HitChangeStateClip: the first frame that touches somebody strikes all who are in the box, and the ball is gone.
+        let once = c.common.aim.flight;
         for &j in self.reached(&c.ctx.impact, point).iter() {
             let e = self.foe(j);
-            if x.seen.contains(&e.uid) || e.flags & 1 != 0 {
+            if x.seen.contains(&e.uid) || e.flags & 1 != 0 || once && self.pat.is_some() && self.in_the_air(j) {
                 continue;
             }
             x.seen.push(e.uid);
             let key = self.key(j);
             let ev = Ev::Shot(&x.serial.text, x.shot);
             let s = x.serial.spec;
-            let atk = fdiv(c.party[i][0] * s.ratio, 1000);
-            let (defense, void) = self.foe(j).at(c.defense, self.now);
+            let atk = fdiv(self.party[i][0] * s.ratio, 1000);
+            let (defense, void) = self.guarded(j);
             let roll = self.roll(c.ids[i], CANNON_SRC, &ev, &key, "damage");
-            let bucket = 1.0 + void as f64 / 1000.0;
-            let value = damage(atk, defense, s.shot.as_ref().unwrap().4 / 100.0, 1.0, self.weak(j, 0), bucket, roll);
+            let bucket = 1.0 + void as f64 / 1000.0 - self.cut(j) - self.servant_cut(j);
+            let (weak, element) = self.matchup(i, j, 0);
+            let value = damage(atk, defense, s.shot.as_ref().unwrap().4 / 100.0, 1.0, weak, bucket, roll, element);
             ev!(self, "servant_hit", c.ids[i], "{key}|{value}");
             self.credit_clip(j, value, Some(i), Some(&ev));
         }
-        if self.now.lt(x.start.addi(5).min(x.arrival)) {
+        if self.now.lt(x.start.addi(5).min(x.arrival)) && !(once && !x.seen.is_empty()) {
             x.tick += 1;
             let next = x.start.add(Dec::int(x.tick).divi(60)).min(x.arrival);
             self.at(next, P_CLIP, E::Cannon(x));
@@ -4792,7 +7771,7 @@ impl<'c> Sim<'c> {
             }
         }
         ev!(self, "servant_end", c.ids[i], "{}", s.text);
-        if uid.is_some() && self.auto && c.prof[i].gauge.is_some() {
+        if uid.is_some() && self.auto && c.prof[i].gauge.is_some() && self.present(i) {
             self.check_ready(i);
         }
     }
@@ -4804,19 +7783,25 @@ impl<'c> Sim<'c> {
         let (owner, _, step, rate) = s.spec.hits.as_ref().unwrap();
         let ratio = s.spec.ratio;
         let p = &c.prof[i];
-        let atk = fdiv(c.party[i][0] * ratio, 1000);
+        let atk = fdiv(self.party[i][0] * ratio, 1000);
         let ev = Ev::Shot(&s.text, shot);
-        let crit = c.procs && self.crit(i, &s.text, shot, fdiv((p.crit + c.gear[i].1) * ratio, 1000));
+        // servants: the plant never strikes critically.
+        let crit = c.procs && !c.common.aim.servants && self.crit(i, &s.text, shot, fdiv((p.crit + c.gear[i].1) * ratio, 1000));
         let mult = if crit { fdiv(p.crit_damage * ratio, 1000) as f64 / 1000.0 } else { 1.0 };
-        for &j in self.candidates().iter() {
+        let ids = match (c.common.aim.plant.as_ref().filter(|_| self.pat.is_some()), s.place) {
+            (Some(h), Some(p)) => self.reached(h, p),
+            _ => self.in_reach_of_hits(),
+        };
+        for &j in ids.iter() {
             if self.foe(j).flags & 1 != 0 {
                 continue;
             }
-            let (defense, void) = self.foe(j).at(c.defense, self.now);
-            let bucket = 1.0 + void as f64 / 1000.0;
+            let (defense, void) = self.guarded(j);
+            let bucket = 1.0 + void as f64 / 1000.0 - self.cut(j) - self.servant_cut(j);
             let key = self.key(j);
             let roll = self.roll(c.ids[i], owner, &ev, &key, "damage");
-            let value = damage(atk, defense, rate / 100.0, mult, self.weak(j, 0), bucket, roll);
+            let (weak, element) = self.matchup(i, j, 0);
+            let value = damage(atk, defense, rate / 100.0, mult, weak, bucket, roll, element);
             ev!(self, "servant_hit", c.ids[i], "{}|{value}", self.foe(j).key);
             self.credit_clip(j, value, Some(i), Some(&ev));
         }
@@ -4833,6 +7818,24 @@ mod tests {
 
     fn it(t: Dec, p: i32, n: u32) -> It {
         It { f: t.approx(), p, n, k: n, t }
+    }
+
+    /// sum() of Python 3.12.
+    #[test]
+    fn float_sum() {
+        assert_eq!(fsum([0.6 * 6.0, 0.6 * 4.0, 0.5 * 7.3, 0.75 * 4.0, 0.1]).to_bits(), 12.75f64.to_bits());
+        assert_eq!(fsum([0.1; 10]), 1.0);
+        assert_eq!(fsum([1e16, 1.0, -1e16]), 1.0);
+        assert_eq!(fsum([]), 0.0);
+    }
+
+    /// Own buffs, blessing and damage cuts of an enemy.
+    #[test]
+    fn enemy_own_numbers() {
+        let mut e = foe();
+        assert_eq!(e.at(300, Dec::ZERO), (35, 0));
+        e.mods.push((ix(52), 300));
+        assert_eq!((e.total(ix(52), Dec::ZERO), e.total(ix(54), Dec::ZERO)), (300, 0));
     }
 
     /// Python heap order: exact time, then priority, then insertion.
@@ -4860,8 +7863,59 @@ mod tests {
     fn foe() -> Foe {
         Foe {
             uid: 1, key: "x".into(), ep: [0; 6], acc: [0; 7], flags: 0, until: [Dec::ZERO; 7], any_until: false, fire: 0,
+            base: 27, blessed: (Dec::ZERO, 0), mods: vec![],
             debs: vec![], spans: vec![], hp: 1.0, hp_max: 1.0,
-            body: Body { b: [1.0; 3], attack: [0.0; 5] }, enemy: 0, loc: (0.0, 0.0, 0.0), acts: 0, repeats: 0, pt: (NEVER, (0.0, 0.0)),
+            body: Body { b: [1.0; 3], attack: [0.0; 5] }, enemy: 0, loc: (0.0, 0.0, 0.0), acts: 0, repeats: 0, jams: 0, pt: (NEVER, (0.0, 0.0)),
+            grade: 0, intro: false, entered: false, fresh: false, aim: None, stroll: None, rest: Dec::ZERO, rests: 0, flight: None, scorch: 0, crumbles: 0, holds: 0, petrified: None, heat: vec![], struck: None,
+        }
+    }
+
+    /// REVIEW_DEATH_KO.md, section 7: 혜성 with 171,000 left in line 1, a chain of 417,939. tools/late_case.py writes the
+    /// inputs and names their folder; without it there is nothing to test.
+    #[test]
+    fn a_chain_beyond_the_first_line() {
+        use crate::val::decode;
+        let Ok(folder) = std::env::var("ABYSS_LATE_CASE") else { return };
+        let bytes = |name: &str| std::fs::read(format!("{folder}/{name}")).unwrap();
+        let ctx = std::sync::Arc::new(Ctx::new(&decode(&bytes("context")).unwrap()).unwrap());
+        let count: usize = String::from_utf8(bytes("count")).unwrap().parse().unwrap();
+        for (mode, line, dealt) in [("full", 380_800, 171_000), ("carry", 380_800 - 246_939, 417_939), ("minions", 380_800 - 217_939, 171_000 + 217_939)] {
+            let members =
+                (0..count).map(|k| std::sync::Arc::new(Profile::new(&ctx, &decode(&bytes(&format!("member{k}"))).unwrap()).unwrap())).collect();
+            let card = Card::new(ctx.clone(), members, &decode(&bytes(mode)).unwrap()).unwrap();
+            let tab = card.tab.as_ref().unwrap();
+            assert_eq!(tab.line, 380_800);
+            let mut s = Sim::new(&card, Some(tab.index), false, 1, false, 0);
+            s.phase = 1;
+            s.t.barrier = 0;
+            s.foe_mut(0).hp = 171_000.0;
+            let old = s.t.dealt;
+            s.local = Some(BinaryHeap::new());
+            for v in [100_000, 100_000, 217_939] {
+                s.credit_clip(0, v, None, None);
+            }
+            if mode != "minions" {
+                assert_eq!((s.phase, s.foe(0).hp), (1, 0.0), "{mode}: the line stands while the chain runs");
+            }
+            s.local = None;
+            s.settle();
+            assert_eq!((s.phase, s.foe(0).hp, s.t.dealt - old), (2, line as f64, dealt), "{mode}");
+
+            // a hit that leaves exactly 0: in a chain the minion stands, outside it falls at once
+            let mut s = Sim::new(&card, Some(tab.index), false, 1, false, 0);
+            s.begin(1);
+            assert_eq!(s.adds.len(), 12);
+            let (a, b) = (s.adds[0].0, s.adds[1].0);
+            s.foe_mut(a).hp = 100.0;
+            s.foe_mut(b).hp = 100.0;
+            s.local = Some(BinaryHeap::new());
+            s.credit_clip(a, 100, None, None);
+            assert_eq!((s.adds.len(), s.foe(a).hp), (12, 0.0), "{mode}");
+            s.local = None;
+            s.credit_clip(b, 100, None, None);
+            assert_eq!(s.adds.len(), 11, "{mode}");
+            s.settle();
+            assert_eq!(s.adds.len(), 10, "{mode}");
         }
     }
 
@@ -4870,12 +7924,12 @@ mod tests {
         let mut e = foe();
         let t = Dec::int;
         assert!(e.add(false, 300, t(0), t(10), false) && e.add(false, 200, t(5), t(15), true));
-        assert_eq!([e.at(27, t(4)).0, e.at(27, t(5)).0, e.at(27, t(10)).0, e.at(27, t(15)).0], [18, 13, 21, 27]);
+        assert_eq!([e.at(0, t(4)).0, e.at(0, t(5)).0, e.at(0, t(10)).0, e.at(0, t(15)).0], [18, 13, 21, 27]);
         assert!(e.add(true, 500, t(0), t(10), false) && !e.add(true, 400, t(1), t(20), false));
         assert!(e.add(true, 600, t(2), t(3), false));
-        assert_eq!([e.at(27, t(1)).1, e.at(27, t(2)).1, e.at(27, t(3)).1], [500, 600, 0]);
+        assert_eq!([e.at(0, t(1)).1, e.at(0, t(2)).1, e.at(0, t(3)).1], [500, 600, 0]);
         e.cleanse(t(1));
-        assert_eq!(e.at(27, t(1)), (27, 0));
+        assert_eq!(e.at(0, t(1)), (27, 0));
     }
 
     #[test]
@@ -4891,9 +7945,8 @@ mod tests {
     /// 202 raises and 203 lowers the weak-element factor. An ordinary hit ignores both.
     #[test]
     fn weak_factor() {
-        assert_eq!(weak_factor_of(&[], 0, 500), 1.0);
-        assert_eq!(weak_factor_of(&[true, false], 0, 100 - 40), 1.1 + 60.0 / 1000.0);
-        assert_eq!(weak_factor_of(&[true, false], 1, 60), 1.0);
+        assert_eq!(weak_factor_of(true, 100 - 40), 1.1 + 60.0 / 1000.0);
+        assert_eq!(weak_factor_of(false, 60), 1.0);
     }
 
     #[test]

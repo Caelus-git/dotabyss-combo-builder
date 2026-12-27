@@ -7,9 +7,11 @@ import os
 from pathlib import Path
 import sys
 
+import contract
+
 HERE = Path(__file__).resolve().parent
 GB = 2**30
-CPU = 70                        # percent of the PC that all calculation and scan processes may use together
+CPU = 80                        # percent of the PC that all calculation and scan processes may use together
 SPARE = 2*GB                    # stays free: the game may be running
 # Highest private memory measured with 93 characters and all ledger files: calculator 1059 MB (while it reads the ledger for
 # a first card of 180 seconds; 856 MB in a row of twelve cards), each of its processes 470 MB.
@@ -21,6 +23,26 @@ def spec(path=None):
     data = json.loads(path.read_text(encoding="utf-8"))
     data["_root"] = str((path.parent/data.get("path",".")).resolve())
     return data
+
+
+def boss_path(path=None):
+    """The configuration of the second calculator, for the bosses: the folder beside the first one, so that calc/ and the
+    cards that were saved with it stay as they are. Another configuration (tests) names its own. None: no tab for them."""
+    if path:
+        other = json.loads(Path(path).read_text(encoding="utf-8")).get("boss")
+        return Path(path).parent/other if other else None
+    other = HERE/"calc_boss/calculator.json"
+    return other if other.is_file() else None
+
+
+def levels(cfg):
+    """What can be chosen for the bosses: bundle_calc.py copies it from the calculator into its configuration."""
+    return contract.level_lists(cfg.get("levels"))
+
+
+def bond(cfg):
+    """Whether it can calculate with every step of the affection."""
+    return contract.takes_bond(cfg.get("bond"))
 
 
 def describe(cfg):
@@ -71,7 +93,13 @@ def cpu():
 
 def workers(cores,free):
     """The calculator itself keeps one core busy too. At least one: slow is better than nothing."""
-    return max(1,min(8,cores*cpu()//100-1,(free-SPARE-MAIN)//WORKER))
+    return max(1,min(12,cores*cpu()//100-1,(free-SPARE-MAIN)//WORKER))
+
+
+def tight():
+    """Another calculator that rests would cost the next one some of its workers."""
+    cores = os.cpu_count() or 1
+    return workers(cores,room())<workers(cores,1024*GB)
 
 
 def load(cfg,one=False):

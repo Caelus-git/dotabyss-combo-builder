@@ -116,8 +116,9 @@ class Scanner:
         self.thread = None
 
     def state(self):
-        now = self.now
-        return now and now.public()
+        with self.guard:
+            now = self.now
+            return now and now.public()
 
     def start(self,here,pictures=()):
         """here(): is the window that asked still open?"""
@@ -125,10 +126,11 @@ class Scanner:
             old,self.held = self.held or self.now,None
             if old and (old.holding or old.cancel.is_set()):
                 old.cancel.set()
+                thread = self.thread
             else:
                 old = None
         if old:
-            self.thread.join(5)                     # it is only being cleared away
+            thread.join(5)                          # it is only being cleared away
         with self.guard:
             if self.closed or self.now and self.now.phase in ("running","finishing"):
                 raise Busy
@@ -166,7 +168,8 @@ class Scanner:
         return scan
 
     def finish(self,serial):
-        self._get(serial).finish.set()
+        with self.guard:
+            self._get(serial).finish.set()
 
     def cancel(self,serial,keep=False):
         """keep: the page closes a later part. It can be gone on with once more."""
@@ -176,15 +179,16 @@ class Scanner:
                 self.held = None
                 held.cancel.set()
                 return
-        scan = self._get(serial)
-        if keep and scan.again and scan.phase in ("running","finishing"):
-            scan.quiet = True
-            scan.finish.set()
-            return
-        scan.cancel.set()
-        if scan.phase in ("done","error"):
+            scan = self._get(serial)
+            if keep and scan.again and scan.phase in ("running","finishing"):
+                scan.quiet = True
+                scan.finish.set()
+                return
+            scan.cancel.set()
+            if scan.phase not in ("done","error"):
+                return
             self.now = None
-            self.changed()
+        self.changed()
 
     def take(self,serial):
         """The result, once. Nothing of the scan stays here afterwards."""
@@ -202,8 +206,8 @@ class Scanner:
         with self.guard:
             self.closed = True
             scan,thread = self.now or self.held,self.thread
-        if scan:
-            scan.cancel.set()
+            if scan:
+                scan.cancel.set()
         if thread:
             thread.join(8)
 
@@ -232,7 +236,8 @@ class Scanner:
                 proc.stdin.write(b"go\n")
                 proc.stdin.flush()
                 phase = self._follow(scan,proc,lines)
-        except (OSError,ValueError,KeyError,TypeError) as exc:
+        except Exception as exc:
+            phase = "error"
             logging.error("scan: %s",type(exc).__name__)
         finally:
             if job:
@@ -248,8 +253,12 @@ class Scanner:
                         pass
         scan.pictures = [None]*len(scan.pictures)
         if phase=="error" and scan.last and (scan.view["known"] or scan.view["ask"]):
-            scan.result,phase = result(dict(scan.last,complete=False,seen_all=False),self.known),"done"     # what was read is not lost
-        scan.last,scan.phase = None,phase
+            try:
+                scan.result,phase = result(dict(scan.last,complete=False,seen_all=False),self.known),"done"     # what was read is not lost
+            except Exception as exc:
+                logging.error("scan: %s",type(exc).__name__)
+        with self.guard:
+            scan.last,scan.phase = None,phase
         self.changed()
 
     @staticmethod
@@ -291,7 +300,8 @@ class Scanner:
             if scan.cancel.is_set() or not scan.here():
                 return "cancelled"
             if scan.finish.is_set() and until is None:
-                until,scan.phase = time.monotonic()+FINISH,"finishing"
+                with self.guard:
+                    until,scan.phase = time.monotonic()+FINISH,"finishing"
                 proc.stdin.write(b"finish\n")
                 proc.stdin.flush()
                 self.changed()

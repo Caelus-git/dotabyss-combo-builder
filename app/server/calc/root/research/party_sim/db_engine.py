@@ -16,6 +16,8 @@ from party_sim import Timeline,Member,Clock
 import combat
 from sp46 import Assumptions,Patterns,PATTERNS
 from spatial import Spatial
+from burn import Burn
+from foes import Foes,with_void
 from crystal import Enemy,Battle
 from draws import Draws
 
@@ -77,11 +79,18 @@ def construct(cls,p,s,seed=0,*args,**kw):
         opt = args[0] if args else kw.pop('opt',combat.Options())
     require(not kw and not s.debuff_resist and s.level==100,'unconverted scenario')
     require(s.rank==1,'rank is an OFF input, use db_rank',s.rank)
+    if s.boss_tab:
+        from boss_tab import tab_inputs
+        require(bool(pattern) and cfg==Assumptions(),'boss_tab needs a boss and no other assumptions')
+        s,cfg = tab_inputs(s,pattern)
     # Every body and add of the six patterns has unit type 1101 or 0 (m_enemies), none is ore (s6/audit_ore.csv).
     require(not (pattern and s.db_ore),'no MineEnemy in the SP46 patterns')
     records,gear = validate(p,s,opt,pattern)
     from db_geometry import snapshot
     geometry = snapshot() if pattern else None
+    if s.boss_tab:
+        from boss_tab import tab_geometry
+        geometry = tab_geometry(geometry,pattern,s.boss_level)
     pairs = assign(p,s,{a.id:a for a in profiles},pattern)
     simulation,script = Simulation,None
     if s.db_boss_buffs:
@@ -98,10 +107,63 @@ def construct(cls,p,s,seed=0,*args,**kw):
     if pattern and s.db_fc_place:
         from fc_place import ranges,stands as places
         place = (s.db_fc_place,ranges(),places())
+    if 'hate_first' in s.aim_rules:
+        from fc_place import normal_ranges
+        place = (*place,normal_ranges())
+    if s.gear2:
+        place = (*place,'gear2')
+    if s.cast_safe:
+        place = (*place,'cast_safe',tuple(sorted(s.cast_safe)))
+    if s.hit_rules:
+        place = (*place,'hit_rules',tuple(sorted(s.hit_rules)))
+    if s.heal_atk:
+        place = (*place,'heal_atk')
+    if s.crest_stats:
+        place = (*place,'crest_stats')
+    if s.foe_rules:
+        place = (*place,'foe_rules',tuple(sorted(s.foe_rules)))
+    if s.burn_hurt:
+        place = (*place,'burn_hurt',s.burn_hurt)
+    if s.aim_rules:
+        place = (*place,'aim_rules',tuple(sorted(s.aim_rules)))
+    if 'aerial' in s.aim_rules:
+        from spatial import aerial_print
+        place = (*place,aerial_print())
+    if s.bond:
+        from bond import fingerprint as bond_print
+        place = (*place,'bond',s.bond,bond_print())
+    if s.armour:
+        from wear import fingerprint as armour_print
+        place = (*place,'armour',armour_print())
+    from main_rules import MainRules,switches,fingerprint as main_print
+    if pattern and not s.boss_tab and switches(s):
+        from boss_buffs import BossBuffs,variant
+        from incoming import Incoming
+        from late_death import LateDeath
+        from tab_walk import TabWalk
+        simulation = variant(*((TabWalk,) if s.tab_walk else ()),*((LateDeath,) if s.late_death else ()),MainRules,
+                             *((Incoming,) if attack else ()),*((BossBuffs,) if s.db_boss_buffs else ()),Simulation)
+        place = (*place,'main_rules',switches(s),main_print())
+    if s.boss_tab:
+        from boss_tab import BossTab,fingerprint,level_print
+        from tab_walk import TabWalk
+        from late_death import LateDeath
+        from jam import Jam
+        simulation = variant(*((TabWalk,) if s.tab_walk else ()),*((LateDeath,) if s.late_death else ()),*((Jam,) if s.jam else ()),BossTab,Incoming,BossBuffs,Simulation)
+        place = (*place,'boss_tab',s.boss_tab,fingerprint(),*(('tab_strength',s.tab_strength) if s.tab_strength!=1000 else ()),
+                 *(('tab_hand',s.tab_hand) if s.tab_hand else ()),*(('tab_walk',) if s.tab_walk else ()),*(('late_death',s.late_death) if s.late_death else ()),
+                 *(('kill_mana',) if s.kill_mana else ()),*(('jam',) if s.jam else ()),*(('boss_level',s.boss_level,level_print()) if s.boss_level is not None else ()))
     return simulation(p,s,seed,pattern,cfg,opt,profiles,records,gear,geometry,pairs,
                       digest(key,s,s.db_entry_cleanse,s.db_update_hz,s.synthetic_ep,s.db_humena_dodge,s.dodge_rules,s.db_enemy_traits,s.db_assist_bonus,s.db_break_mana,
                              s.db_building,s.db_armor,s.db_rank,s.db_ore,pre_battle(s,pattern),s.db_orb_delay,s.db_boss_buffs,attack,s.db_standing,s.db_heal_follow,end_window(s,pattern),script,tuple(crystal_hits().items()),seed,pattern,cfg,opt,records,pairs,
                              geometry.digest if geometry else None,*place),perf_counter()-t)
+
+
+def body_resistance(s,pattern):
+    if s.boss_tab:
+        from boss_tab import resist
+        return resist(pattern,s.boss_level)
+    return resistance(pattern) if pattern else s.synthetic_ep
 
 
 def replay(team,scenario,seed,ref,pattern=None,expected=None,opt=combat.Options(),receipts=()):
@@ -123,7 +185,7 @@ from skill_runtime import Skills,crystal_hits
 from gear_runtime import Equipment,assign
 
 
-class Simulation(Equipment,Skills,Dispatch,StateEvents,Spatial,Patterns):
+class Simulation(Equipment,Skills,Dispatch,StateEvents,Burn,Foes,Spatial,Patterns):
     rankable = member_hits = False
     # Clip seconds: Starvoice 4.483 s and Wishonastar 3.983 s into the action, Pulsation 8.583 s
     # (the players break the barrier at an unknown moment of its 9 s). Surviving pays at the end of the action.
@@ -147,6 +209,13 @@ class Simulation(Equipment,Skills,Dispatch,StateEvents,Spatial,Patterns):
         self.lost = None  # battle time of a defeat (incoming.py)
         self.combat_rng = Draws('combat/'+str(seed),True)
         self.channels = Channels(profiles,self.streams)
+        self.channels.crest_stats = s.crest_stats
+        self.channels.hp_link = 'hp_link' in s.foe_rules
+        self.petrified = {}                           # foes.py: add -> (key, number, action, args) that waits
+        self.scorched = {}                            # burn.py: enemy key -> number of its last burn
+        if s.bond:
+            from bond import gains
+            self.channels.bond = gains(self.channels.profiles,s.bond)
         self.counters['subscriptions'] = len(self.channels.effects)+len(self.channels.start)
         self.now,self.q,self.done = D(0),[],False
         self.timer_origin = -pre_battle(s,pattern)
@@ -169,7 +238,7 @@ class Simulation(Equipment,Skills,Dispatch,StateEvents,Spatial,Patterns):
             self.pulsation_times = Patterns.pulsation_times
         self.observe_hit = False
         self.reduction = 0
-        self.enemies = {0:Landing((pattern,'body'),resistance(pattern) if pattern else s.synthetic_ep,
+        self.enemies = {0:Landing((pattern,'body'),body_resistance(s,pattern),
                          self.streams,Enemy('boss',number(s.defense)))}
         self.gauge = normal_data()
         self.dynamic = False
@@ -220,6 +289,10 @@ class Simulation(Equipment,Skills,Dispatch,StateEvents,Spatial,Patterns):
         self.index_listeners()
         self.counters['prepare_us'] = round((perf_counter()-t)*1e6)
 
+    def matchup(self,i,j):
+        """(weak, resistance 0..1) of enemy slot j against a hit of member i. The main cards have no element."""
+        return bool(self.s.weak and self.s.weak[j]),0
+
     def outgoing(self,i,b,e):
         value = b[41]
         if i in self.filtered:
@@ -242,6 +315,7 @@ class Simulation(Equipment,Skills,Dispatch,StateEvents,Spatial,Patterns):
         return self.audit_log
 
     _pose_stamp = _candidate_stamp = None
+    member_ep = (0,)*6                       # ailment resistance that every member has
 
     def pose(self):
         stamp = (self.now,self.boss_origin,self.boss_motion,self.move_start)
@@ -274,7 +348,7 @@ class Simulation(Equipment,Skills,Dispatch,StateEvents,Spatial,Patterns):
         return self.streams.ordinal(*key)
 
     def at(self,t,priority,fn,*args):
-        if getattr(fn,'__self__',None) is not self or fn.__module__ not in ('db_contract','db_engine','skill_runtime','clip_dispatch','summons','subscriptions','sp46','spatial','gear_runtime','boss_buffs','incoming','fc_place'):
+        if getattr(fn,'__self__',None) is not self or fn.__module__ not in ('db_contract','db_engine','skill_runtime','clip_dispatch','summons','subscriptions','sp46','spatial','gear_runtime','boss_buffs','incoming','fc_place','boss_tab','tab_walk','late_death','jam','main_rules','burn','foes'):
             self.counters['legacy_writes'] += 1
             raise Unsupported(('legacy reservation',fn))
         n = self.counters['scheduled']
@@ -311,7 +385,8 @@ class Simulation(Equipment,Skills,Dispatch,StateEvents,Spatial,Patterns):
 
     def foe_state(self,e):
         """DEF side of an enemy for a hit now. boss_buffs.BossBuffs adds what the boss gives itself."""
-        return e.damage_state(self.now)
+        state = e.damage_state(self.now)
+        return with_void(state,1) if 'stone' in self.s.foe_rules and e.active(3,self.now) else state
 
     def charmed(self,n):
         return self.enemies[n].active(5,self.now)
@@ -418,7 +493,8 @@ class Simulation(Equipment,Skills,Dispatch,StateEvents,Spatial,Patterns):
                 self.issues.append((i,node.key,'excluded','no_action_20 / no gauge'))
                 return
             base = self.gauge[i]*v//1000
-            self.m[i].gauge += D(base)*(1000+self.channels.stats(i)['efficiency'])/1000
+            value = D(base)*(1000+self.channels.stats(i)['efficiency'])/1000
+            self.m[i].gauge += value*(1000+self.channels.bond[i][2])/1000 if self.channels.bond else value
         else:
             require(k in STACKS,k)
             self.stack(i,k,v,node.key,('start',node.key),a,node.effect)
@@ -453,6 +529,8 @@ class Simulation(Equipment,Skills,Dispatch,StateEvents,Spatial,Patterns):
             return
         self.score('total',min(value,self.enemy_hp[n]) if n else value)
         self.enemy_hp[n] -= value
+        if value>0:
+            self.crumble(n,event)
         if n:
             if self.enemy_hp[n]<=0:
                 victim = self.enemy_key(n)
@@ -463,17 +541,21 @@ class Simulation(Equipment,Skills,Dispatch,StateEvents,Spatial,Patterns):
                 self.notify_db('DeadEnemy',actor,cause)
         else:
             self.score('boss',value)
-            if self.phase==1 and self.enemy_hp[0]<=0:
-                self.enemy_hp[0] += self.cfg.line
-                self.phase = 2
-                self.at(self.now,.5,self.begin,2)
-            if self.phase==2 and self.enemy_hp[0]<=0 and not self.entry_queued:
-                self.entry_queued = True
-                self.at(self.now,101,self.enter_line_three)
-            if self.enemy_hp[0]<=0:
-                # The assault body has its own pool, whose size is not modelled. Refill it
-                # so that HP-ordered targeting does not read the clamped remainder.
-                self.enemy_hp[0] = 1 if self.entry_time is None else self.cfg.line
+            self.body_lines()
+
+    def body_lines(self):
+        """What an emptied HP line of the boss starts."""
+        if self.phase==1 and self.enemy_hp[0]<=0:
+            self.enemy_hp[0] += self.cfg.line
+            self.phase = 2
+            self.at(self.now,.5,self.begin,2)
+        if self.phase==2 and self.enemy_hp[0]<=0 and not self.entry_queued:
+            self.entry_queued = True
+            self.at(self.now,101,self.enter_line_three)
+        if self.enemy_hp[0]<=0:
+            # The assault body has its own pool, whose size is not modelled. Refill it
+            # so that HP-ordered targeting does not read the clamped remainder.
+            self.enemy_hp[0] = 1 if self.entry_time is None else self.cfg.line
 
     def before_battle(self):
         """Scene entry to 6:00. Only timers, their effects and running buffs move. Passive, quest-start and

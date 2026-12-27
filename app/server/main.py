@@ -28,6 +28,7 @@ import process
 import rostercode
 import scanner
 import store
+import tray
 import updater
 
 WEB = SERVER.parent/"web"
@@ -40,9 +41,10 @@ OLD_EXE = "어비스 편성 노트.exe"      # the launcher of the copies before
 ANSWER_WAIT = 45                # seconds a second start waits for the first one: to answer, or to end
 FIRST_WAIT = 120                # seconds for the first window to appear
 RESTART_WAIT = 20               # seconds after an update until a browser is opened, when no window came back
+LEAVE_WAIT = .8                # seconds for the open windows to save and to say that the program ends
 CLOSE_WAIT = 8                  # seconds after the last window closed; a reload is faster
 PING = 1.5
-FIELDS = ("owned","breakthrough_mode","breakthroughs","scanned","tracked_gear","check","void_unlocked","view")
+FIELDS = ("owned","breakthrough_mode","breakthroughs","scanned","tracked_gear","check","affection","void_unlocked","view")
 WINDOW = re.compile(r"[\w-]{1,64}")
 PROBE = contract.ALL_CARDS[0]   # its request shows whether a change of the profile changes the calculation
 TEXT = json.loads((WEB/"strings.json").read_text(encoding="utf-8"))
@@ -60,7 +62,7 @@ def language(root):
     """Of the screen. Decided once and then kept in settings.json. None: not yet, the first page says it (App.meet)."""
     saved = None
     with suppress(OSError,ValueError):
-        saved = json.loads(store.patient((root/"settings.json").read_bytes,2).decode("utf-8"))
+        saved = json.loads(store.patient((root/"settings.json").read_bytes,2).decode("utf-8-sig"))
     saved = saved if isinstance(saved,dict) else {}
     if isinstance(saved.get("lang"),str) and saved["lang"] in LANGS:
         return saved["lang"]
@@ -84,11 +86,12 @@ def preferred(header):
 
 def spoken(root):
     """For a message without a page: as on the page, before the first one as Windows itself."""
-    lang = language(root)
-    if lang is None:
-        import ctypes
-        lang = "ko" if ctypes.windll.kernel32.GetUserDefaultUILanguage()&0x3ff==0x12 else "ja"
-    return words(lang)["server"]
+    return words(language(root) or system_language())["server"]
+
+
+def system_language():
+    import ctypes
+    return "ko" if ctypes.windll.kernel32.GetUserDefaultUILanguage()&0x3ff==0x12 else "ja"
 
 
 def words(lang):
@@ -109,10 +112,12 @@ class App:
         self.root = Path(root)
         self.root.mkdir(parents=True,exist_ok=True)
         self.settings = self.root/"settings.json"
+        self.port = None
         self.lang = language(self.root)
         self.token = secrets.token_urlsafe(32)
         self.stop = threading.Event()
         self.guard = threading.Lock()
+        self.awaited = 0            # until when a window is expected that was opened in the notification area
         self.windows,self.left = 0,time.monotonic()+FIRST_WAIT-CLOSE_WAIT
         people = json.loads((WEB/"data/characters.json").read_text(encoding="utf-8"))["characters"]
         for folder in (self.root,self.root/"results"):
@@ -123,30 +128,67 @@ class App:
         self.fake = facts["fake"]
         self.cap = process.Cap()
         self.calc = process.Calculator(spec_path,self.root/"calculator.log",self.cap)
-        self.planner = planner.Planner(self.calc,store.Results(self.root),facts["versions"])
+        path = adapter.boss_path(spec_path)         # None: this copy of the program has no bosses
+        boss = path and (process.Calculator(path,self.root/"calculator_boss.log",self.cap),adapter.describe(adapter.spec(path))["versions"],
+                         adapter.levels(adapter.spec(path)),adapter.bond(adapter.spec(path)))
+        self.planner = planner.Planner(self.calc,store.Results(self.root),facts["versions"],boss,adapter.bond(adapter.spec(spec_path)))
         self.scan = scanner.Scanner(self.profile.known,self.planner.touch,self.cap)
         self.updates = updater.Updates(program,CONFIG,self.planner.touch,self.replace,self.cap)
-        self.replaced = False
+        self.replaced = self.ending = False
+        self.tray = None
         self.seen = {}              # window id -> [open connections, when the last one closed]
 
     def replace(self):
         """A new version is installed. The windows hear of it before this one ends."""
-        self.replaced = True
+        with self.guard:
+            if self.ending or self.stop.is_set():
+                return
+            self.replaced = True
         time.sleep(.8)
         self.stop.set()
 
+    def leave(self):
+        """The user ends the program, on the page or in the notification area. The other windows hear of it, too."""
+        with self.guard:
+            if self.ending:
+                return
+            self.ending,here = True,self.windows>0
+        self.planner.touch()
+        if here:
+            time.sleep(LEAVE_WAIT)
+        self.stop.set()
+
+    def tray_texts(self):
+        """English in every language (user, 2026-12-27)."""
+        say = TEXT["tray"]
+        return dict(say,tip=say["name"] if self.planner.current is None else say["busy"])
+
+    def expect(self):
+        """A browser is about to open a window, and may have to start first."""
+        with self.guard:
+            self.awaited = time.monotonic()+RESTART_WAIT
+
     def status(self):
         with self.guard:                # a window is about to open, or a second start is about to open one
-            self.left = max(self.left,time.monotonic())
+            now = time.monotonic()
+            self.left = max(self.left,now)
+            if self.windows<=0:
+                self.awaited = max(self.awaited,now+RESTART_WAIT)
         return dict(program=PROGRAM,version=VERSION,token=self.token,fake=self.fake)
 
     def boot(self):
-        return dict(profile=self.profile.view(),rev=self.profile.rev,notice=self.profile.notice,first=self.first,
-                    state=self.planner.snapshot(),update=self.updates.state())
+        with self.guard:                # a save in between: the roster before it under the new number, or its cards beside the new roster
+            lists = self.planner.levels
+            return dict(bosses=self.planner.boss is not None,
+                        levels=lists and dict(lists,usual={b:contract.usual(b,lists) for b in contract.BOSSES},very_hard=contract.VERY_HARD),
+                        affection=contract.AFFECTION if self.planner.bond or self.planner.boss_bond else None,profile=self.profile.view(),rev=self.profile.rev,notice=self.profile.notice,first=self.first,
+                        state=self.planner.snapshot(),update=self.updates.state())
 
     def window(self,delta,name=None):
         with self.guard:
             self.windows += delta
+            if delta>0:
+                self.awaited = 0
             self.left = time.monotonic()
             if name:
                 row = self.seen.setdefault(name,[0,0])
@@ -174,33 +216,34 @@ class App:
 
     def remember(self,port=None):
         """settings.json: the address and the language, also that none is decided yet."""
-        if port is None:
-            with suppress(OSError,ValueError,KeyError,TypeError):
-                port = json.loads(self.settings.read_text(encoding="utf-8"))["port"]
-        store.atomic(self.settings,json.dumps(({} if port is None else dict(port=port))|dict(lang=self.lang)))
+        if port is not None:
+            self.port = port
+        store.atomic(self.settings,json.dumps(({} if self.port is None else dict(port=self.port))|dict(lang=self.lang)))
 
     def abandoned(self):
         with self.guard:
-            return self.windows<=0 and time.monotonic()-self.left>CLOSE_WAIT
+            return self.windows<=0 and time.monotonic()-self.left>CLOSE_WAIT and time.monotonic()>self.awaited
 
     @staticmethod
-    def card(view):
+    def card(view,tab=None):
         view = store.clean_view(view)
+        if tab=="boss":
+            return f"boss-{view['boss']}-{view['mode']}-{view['crystal']}"
         return contract.card_name(view["mode"],view["crystal"],view["length"])
 
     def route(self,path,data):
         if path=="/api/boot":
             return self.boot()
         if path=="/api/profile":
-            self.first = False
             with self.guard:
                 before = self.profile.view()
                 saved = self.profile.save({k:data[k] for k in FIELDS if k in data})
-                if contract.request(before,PROBE)!=contract.request(saved,PROBE):
+                self.first = False
+                if contract.request(before,PROBE)!=contract.request(saved,PROBE) or before["affection"]!=saved["affection"]:
                     self.planner.reset()    # every card belongs to the old roster
                 elif before["void_unlocked"] and not saved["void_unlocked"]:
                     self.planner.lock_void()
-            return dict(profile=saved,rev=self.profile.rev)
+                return dict(profile=saved,rev=self.profile.rev)
         if path=="/api/legacy":             # what v0.1.2 kept in the browser, only before anything was saved here
             with self.guard:
                 if self.first:
@@ -210,13 +253,14 @@ class App:
         if path=="/api/plan":
             with self.guard:            # a save in between would bring back cards of the roster before it
                 profile = self.profile.view()
-                self.planner.plan(profile,self.card(profile["view"]))
-            return self.planner.snapshot()
+                self.planner.plan(profile,self.card(profile["view"],data.get("tab")))
+                return dict(self.planner.snapshot(),rev=self.profile.rev)
         if path=="/api/look":
             with self.guard:
                 saved = self.profile.save(dict(view=data["view"]))
-            self.planner.look(self.card(saved["view"]))
-            return {"ok":True}
+                rev = self.profile.rev
+                self.planner.look(saved,self.card(saved["view"],data.get("tab")))
+            return dict(ok=True,rev=rev)
         if path=="/api/stop":
             self.planner.stop()
             return {"ok":True}
@@ -365,8 +409,9 @@ class Handler(BaseHTTPRequestHandler):
                 now = app.planner.wait(version,PING) if version is not None else app.planner.version
                 line = b"\n"
                 if now!=version or app.profile.rev!=rev:
-                    version,rev = now,app.profile.rev
-                    line = json.dumps(dict(app.planner.snapshot(),rev=rev,scan=app.scan.state(),update=app.updates.state()),ensure_ascii=False,
+                    with app.guard:             # as in boot()
+                        version,rev,cards = now,app.profile.rev,app.planner.snapshot()
+                    line = json.dumps(dict(cards,rev=rev,ending=app.ending,scan=app.scan.state(),update=app.updates.state()),ensure_ascii=False,
                                       separators=(",",":")).encode()+b"\n"
                 self.wfile.write(line)
                 self.wfile.flush()
@@ -376,12 +421,23 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             app.window(-1,name)
 
+    def refuse(self,code,error,most=65536):
+        """An answer before the body is read. Windows throws it away when the connection closes with something unread."""
+        with suppress(OSError,ValueError):
+            left = min(int(self.headers.get("Content-Length","0")),most)
+            while left>0 and (data := self.rfile.read(min(left,65536))):
+                left -= len(data)
+        self.reply(code,{"error":error})
+
     def pictures(self,size):
         """The pictures one after another, their sizes in a header. They go to the reader and nowhere else."""
-        sizes = [int(n) for n in self.headers.get("X-Note-Sizes","").split(",")]
+        try:
+            sizes = [int(n) for n in self.headers.get("X-Note-Sizes","").split(",")]
+        except ValueError:
+            return self.refuse(400,"invalid",2*scanner.TOTAL_BYTES)
         if (self.headers.get_content_type()!="application/octet-stream" or len(sizes)>scanner.PICTURES or size!=sum(sizes)
                 or size>scanner.TOTAL_BYTES or not all(0<n<=scanner.PICTURE_BYTES for n in sizes)):
-            return self.reply(400,{"error":"size"})
+            return self.refuse(400,"size",2*scanner.TOTAL_BYTES)
         data = [self.rfile.read(n) for n in sizes]
         if not all(len(d)==n and scanner.picture(d) for d,n in zip(data,sizes)):
             return self.reply(400,{"error":"picture"})
@@ -393,16 +449,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         app = self.server.app
         if not self.trusted():
-            # Windows throws an answer away when the connection closes with something unread.
-            with suppress(OSError,ValueError):
-                self.rfile.read(max(0,min(int(self.headers.get("Content-Length","0")),65536)))
-            return self.reply(403,{"error":"forbidden"})
+            return self.refuse(403,"forbidden")
         try:
             size = int(self.headers.get("Content-Length","0"))
             if self.path=="/api/scan/pictures":
                 return self.pictures(size)
             if not 0<size<=256*1024 or self.headers.get_content_type()!="application/json":
-                return self.reply(400,{"error":"body"})
+                return self.refuse(400,"body",2*scanner.TOTAL_BYTES)
             data = json.loads(self.rfile.read(size))
             if not isinstance(data,dict):
                 return self.reply(400,{"error":"body"})
@@ -423,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(code,result)
         finally:
             if code==200 and self.path=="/api/quit":
-                app.stop.set()
+                app.leave()
 
 
 def lock(handle):
@@ -445,7 +498,7 @@ def existing(settings,browser,handle):
     end = time.monotonic()+ANSWER_WAIT
     while time.monotonic()<end:
         try:
-            port = json.loads(settings.read_text(encoding="utf-8"))["port"]
+            port = json.loads(settings.read_text(encoding="utf-8-sig"))["port"]
             conn = http.client.HTTPConnection(HOST,port,timeout=.5)
             try:
                 conn.request("GET","/api/status")
@@ -456,7 +509,7 @@ def existing(settings,browser,handle):
                     return True
             finally:
                 conn.close()
-        except (OSError,http.client.HTTPException,KeyError,ValueError):
+        except (OSError,http.client.HTTPException,KeyError,TypeError,ValueError):
             pass
         if lock(handle):
             return False
@@ -467,7 +520,7 @@ def existing(settings,browser,handle):
 def bind(app,settings,patience=0):
     """The address of the last time, because open windows and the browser's memory belong to it."""
     try:
-        port = json.loads(settings.read_text(encoding="utf-8"))["port"]
+        port = json.loads(settings.read_text(encoding="utf-8-sig"))["port"]
     except (OSError,ValueError,KeyError,TypeError):
         port = 0
     choices = [port] if type(port) is int and SAFE_PORTS[0]<=port<SAFE_PORTS[1] else []
@@ -510,7 +563,27 @@ def main():
         import scan_worker
         return scan_worker.main()
     if sys.argv[1:2]==["--check"]:      # an older version asks whether this one starts, before it steps back for it
-        adapter.describe(adapter.spec())
+        main_spec = adapter.spec()
+        adapter.describe(main_spec)
+        path = adapter.boss_path()
+        if path is None:
+            raise FileNotFoundError("calc_boss/calculator.json")
+        boss = adapter.spec(path)
+        adapter.describe(boss)
+        if "manifest.json" in boss.get("fingerprint",[]):
+            manifest = json.loads((Path(boss["_root"])/"manifest.json").read_text(encoding="utf-8"))
+            if not isinstance(manifest["files"],dict) or not manifest["files"]:
+                raise ValueError("boss manifest")
+        adapter.levels(boss)
+        if adapter.bond(main_spec)!=adapter.bond(boss):
+            raise ValueError("boss bond")
+        people = json.loads((WEB/"data/characters.json").read_text(encoding="utf-8"))["characters"]
+        if not isinstance(people,list) or not people or not all(type(c["id"]) is int for c in people):
+            raise ValueError("characters")
+        for lang in LANGS:
+            page = start_page(lang)
+            if b'id="app"' not in page or b'js/main.js' not in page or not isinstance(words(lang)["boss"],dict):
+                raise ValueError("web pages")
         ssl.create_default_context()
         return
     parse = argparse.ArgumentParser()
@@ -538,7 +611,10 @@ def main():
             raise Told(spoken(settings.parent)["locked"]) from exc
         try:
             with bind(app,settings,10 if restarted else 0) as server:
-                app.remember(server.server_port)
+                try:
+                    app.remember(server.server_port)
+                except OSError as exc:
+                    logging.warning("could not save settings.json: %s",exc)
                 if not FROZEN:
                     print(server.url+"/",flush=True)
                 def show():
@@ -548,14 +624,23 @@ def main():
                         webbrowser.open(server.url+"/")
                 if not args.no_browser:
                     threading.Thread(target=show,daemon=True).start()
+                def again():
+                    app.expect()
+                    if not args.no_browser:
+                        webbrowser.open(server.url+"/")
+                if tray.wanted():
+                    app.tray = tray.Tray(WEB/"img/icon.ico",app.tray_texts,again,app.leave)
+                    app.tray.start()
                 if FROZEN and "NOTE_NO_UPDATE" not in os.environ:
                     app.updates.look()
                 elif "NOTE_FAKE_UPDATE" in os.environ:
                     app.updates.pretend(json.loads(os.environ["NOTE_FAKE_UPDATE"]))
                 server.run()
         finally:
+            if app.tray:
+                app.tray.close()
             app.close()
-    if app.replaced and FROZEN:         # after the lock is free
+    if app.replaced and not app.ending and FROZEN:         # after the lock is free
         updater.restart(program_root(),(CONFIG["exe"]+".exe",OLD_EXE,updater.NAME+".exe"))
 
 

@@ -52,6 +52,7 @@ def enemy_count(living,boss=True,dead=0,include_dead=False):
 
 class Patterns:
     space_data = DATA
+    soul = SOUL                              # the add of the nightmare, it stays where it appears
     resonance_times = (27.16,22.66,27.5)     # Starvoice P1, P2, Wishonastar after Meteorshower
     pulsation_times = (41.59,35.09)
     # The caller owns the combat clock. A phase token invalidates outstanding
@@ -126,7 +127,7 @@ class Patterns:
             self.later(3.5667,self.wait_for_clear,20)
 
     def eligible_adds(self):
-        return [n for n in self.adds if self.hold=='withdrawal' or self.adds[n]==SOUL]
+        return [n for n in self.adds if self.hold=='withdrawal' or self.adds[n]==self.soul]
 
     def wait_for_clear(self,timeout):
         self.waiting = True

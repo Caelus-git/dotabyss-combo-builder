@@ -30,11 +30,12 @@ export function createRoster(app, scan) {
     onkeydown: e => { if (e.key === "Escape" && search.value) { e.preventDefault(); reset(); } }});
   const clear = h("button.clear", {type: "button", "aria-label": T.roster.clear, hidden: true, onclick: reset}, icon("close"));
   const lanes = h("div.segments", {role: "group", "aria-label": T.roster.filter}, ["all", ...LANES].map(l =>
-    h("button", {type: "button", "data-lane": l, "aria-pressed": String(l === lane), onclick: () => {
-      lane = l;
-      for (const b of lanes.children) b.setAttribute("aria-pressed", String(b.dataset.lane === l));
-      update();
-    }}, T.lane[l])));
+    h("button", {type: "button", "data-lane": l, "aria-pressed": String(l === lane), onclick: () => narrow(l)}, T.lane[l])));
+  function narrow(l) {
+    lane = l;
+    for (const b of lanes.children) b.setAttribute("aria-pressed", String(b.dataset.lane === l));
+    update();
+  }
   const none = h("p.none", {hidden: true}, T.roster.none);
 
   function reset() { search.value = query = ""; update(); search.focus(); }
@@ -137,9 +138,10 @@ export function createRoster(app, scan) {
     if (tool === "set") return pickMany(group.shown, on);
     const ids = group.shown.filter(id => app.owned.has(id) !== on);
     if (!ids.length) return;
+    const undo = app.memory(ids);
     app.own(ids, on);
     toast(fmt(on ? T.roster.turnedOn : T.roster.turnedOff, {n: ids.length}),
-      {label: T.roster.undo, run: () => app.own(ids, !on)});
+      {label: T.roster.undo, run: undo});
   }
 
   const sections = RARITIES.map(rarity => {
@@ -172,6 +174,7 @@ export function createRoster(app, scan) {
     if (key === placed) return;
     placed = key;
     const up = new Set(ask), focus = document.activeElement;
+    for (const [id, tile] of tiles) if (doubts.contains(tile) !== up.has(id)) tile.tabIndex = -1;
     for (const g of groups) g.lanes.forEach((lane, k) => lane.querySelector(".tiles").replaceChildren(
       ...g.list.filter(c => c.lane === LANES[k] && !up.has(c.id)).map(c => tiles.get(c.id))));
     doubts.replaceChildren(...ask.map(id => tiles.get(id)));
@@ -202,8 +205,11 @@ export function createRoster(app, scan) {
       }
     }
     doubtBox.hidden = !doubts.querySelector(".tile:not([hidden])");
-    if (!doubtBox.hidden && !doubts.querySelector(".tile[tabindex='0']:not([hidden])"))
-      doubts.querySelector(".tile:not([hidden])").tabIndex = 0;
+    const stop = doubts.querySelector(".tile[tabindex='0']");
+    if (!stop || stop.hidden) {
+      if (stop) stop.tabIndex = -1;
+      if (!doubtBox.hidden) doubts.querySelector(".tile:not([hidden])").tabIndex = 0;
+    }
     none.hidden = total > 0;
     none.textContent = tool === "set" && !app.owned.size ? T.stage.empty : T.roster.none;
     for (const id of picked) if (tiles.get(id).hidden) picked.delete(id);      // never change what is not visible
@@ -223,6 +229,10 @@ export function createRoster(app, scan) {
     h("div", h("h3#lead-title", T.lead.title), h("p", T.lead.how), h("small", T.lead.byHand)),
     h("div.lead-go", h("button.scan-first", {type: "button", onclick: () => read(scan.game)}, T.scan.start), pictures()));
   const way = h("section.way", h("h3#way-title", T.stage.title), ways, wayHelp, reading);
+  // The same kind of choice: it holds for every character and for both result pages.
+  const steps = h("div.segments.steps-of", {role: "group", "aria-labelledby": "affection-title"}, Object.keys(app.points ?? {}).map(Number).map(n =>
+    h("button", {type: "button", "data-affection": n, onclick: () => { if (n !== app.affection) app.setAffection(n); }}, n)));
+  const affectionHelp = h("p"), affection = h("section.way.affection", {hidden: !app.points}, h("h3#affection-title", T.affection.title), steps, affectionHelp);
   const intro = h("p"), faster = h("p.faster", T.roster.faster);
   const tools = h("div.segments.tools", {role: "group", "aria-label": T.stage.tool}, ["one", "own", "set"].map(t =>
     h("button", {type: "button", "data-tool": t, onclick: () => { tool = t; picked.clear(); update(); }}, T.stage[t])));
@@ -242,7 +252,7 @@ export function createRoster(app, scan) {
   const el = h("section#page-roster", {"aria-labelledby": "roster-title"},
     h("div.intro", h("div", h("h2#roster-title", {tabindex: "-1"}, T.roster.title), intro, faster),
       h("div.codes", copy, h("button.quiet.import-open", {type: "button", onclick: () => importDialog(app, scan)}, T.roster.import))),
-    lead, way, scan.box, toolbar,
+    lead, way, affection, scan.box, toolbar,
     doubtBox, sections, none, block, choice.el);
 
   function update() {
@@ -255,7 +265,10 @@ export function createRoster(app, scan) {
     for (const b of ways.children) b.setAttribute("aria-pressed", String(b.dataset.way === app.way));
     for (const b of tools.children) b.setAttribute("aria-pressed", String(b.dataset.tool === tool));
     wayHelp.textContent = custom ? T.stage.customHelp : T.basis.breakthroughHelp;
+    for (const b of steps.children) b.setAttribute("aria-pressed", String(Number(b.dataset.affection) === app.affection));
+    if (app.points) affectionHelp.textContent = fmt(T.affection.help, {n: app.points[app.affection]});
     lead.hidden = !first;
+    affection.hidden = first || !app.points;                // the first page is full: it comes with the first value
     way.classList.toggle("small", first || !custom);        // the one-line tools, or only what is left of them
     intro.hidden = scanButton.hidden = first;
     picturesButton.hidden = first || !custom;
@@ -298,7 +311,18 @@ export function createRoster(app, scan) {
     document.getElementById("items-title").focus({preventScroll: true});
   }
 
-  return {el, search, update, toGear, scan: () => read(scan.game)};
+  // Everybody of one lane, also who is not owned: whoever is missing can be ticked at once.
+  function toLane(l) {
+    if (tool === "set") tool = app.way === "custom" ? "one" : "own";
+    search.value = query = "";
+    narrow(l);
+    const first = [doubtBox, ...groups.map(g => g.el)].find(e => !e.hidden);
+    first.style.scrollMarginTop = `${parseFloat(getComputedStyle(toolbar).top) + toolbar.getBoundingClientRect().height + 8}px`;
+    first.scrollIntoView({block: "start", behavior: "instant"});
+    lanes.querySelector(`[data-lane=${l}]`).focus({preventScroll: true});
+  }
+
+  return {el, search, update, toGear, toLane, scan: () => read(scan.game)};
 }
 
 async function copyCode(app) {
@@ -343,14 +367,19 @@ function importDialog(app, scan) {
     if (found) {
       const covered = new Set(found.covered), keep = [...app.owned].filter(id => !covered.has(id));
       const values = new Map(app.stages);
-      if (typed(found)) for (const id of covered) values.set(id, found.breakthroughs[id] ?? 0);
+      if (typed(found)) for (const id of found.owned) values.set(id, found.breakthroughs[id] ?? 0);
       scan.clear();
       app.replace([...found.owned, ...keep], found.tracked_gear, found.breakthrough_mode ?? app.way, values);
       toast(fmt(T.import.done, {n: found.owned.length}));
       return dialog.close();
     }
+    if (main.disabled) return;
+    const raw = field.value;
+    main.disabled = true;
     try {
-      found = await post("import", {code: field.value});
+      const checked = await post("import", {code: raw});
+      if (field.value !== raw || !dialog.open) return;
+      found = checked;
       const covered = new Set(found.covered), extra = [...people.values()].filter(c => !covered.has(c.id));
       show([fmt(T.import.found, {n: found.owned.length}),
         found.has_gear ? fmt(T.import.gear, {n: found.tracked_gear.length}) : T.import.noGear,
@@ -358,8 +387,11 @@ function importDialog(app, scan) {
         !found.breakthrough_mode ? T.import.stagesNone : found.breakthrough_mode === "default" ? T.import.stagesDefault : "",
         typed(found) ? fmt(T.import.stages, {n: found.owned.filter(id => found.breakthroughs[id]).length}) : ""]);
     } catch (err) {
+      if (field.value !== raw || !dialog.open) return;
       found = null;
       show(err.status === 400 ? T.import.invalid : T.notice.requestFailed, true);
+    } finally {
+      main.disabled = false;
     }
   }
   show();

@@ -15,16 +15,17 @@ BROKEN_JA = "アプリのファイルが見つからないか、壊れていま�
 
 def broken():
     """The language as in server/main.py, which may be the damaged part: chosen, or Korean for an older roster, or as Windows itself."""
-    root,saved = Path(sys.executable).resolve().parent,None
-    try:
-        saved = json.loads((root/"settings.json").read_text(encoding="utf-8"))
-    except (OSError,ValueError):
-        pass
-    saved = saved if isinstance(saved,dict) else {}
-    if saved.get("lang") in ("ko","ja"):
-        return BROKEN if saved["lang"]=="ko" else BROKEN_JA
-    if "port" in saved and "lang" not in saved or any((root/n).exists() for n in ("profile.json","profile.bak.json")):
-        return BROKEN
+    local = Path(os.environ.get("LOCALAPPDATA") or Path.home())/"dotabyss-party-note"
+    for root in (Path(sys.executable).resolve().parent,local):
+        try:
+            saved = json.loads((root/"settings.json").read_text(encoding="utf-8-sig"))
+        except (OSError,ValueError):
+            saved = None
+        saved = saved if isinstance(saved,dict) else {}
+        if saved.get("lang") in ("ko","ja"):
+            return BROKEN if saved["lang"]=="ko" else BROKEN_JA
+        if "port" in saved and "lang" not in saved or any((root/n).exists() for n in ("profile.json","profile.bak.json")):
+            return BROKEN
     return BROKEN if ctypes.windll.kernel32.GetUserDefaultUILanguage()&0x3ff==0x12 else BROKEN_JA
 
 

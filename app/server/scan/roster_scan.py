@@ -5,7 +5,7 @@
 
 좌표는 모두 '카드 좌표'다: 1920x1080 화면의 카드 왼쪽 위 바깥 모서리가 (0,0), 1단위 = 그 화면의 1픽셀.
 """
-import base64, io, json, math, os, re, statistics, sys, time
+import base64, collections, io, json, math, os, re, statistics, sys, time
 from math import sumprod
 from PIL import Image, ImageChops, ImageFilter
 
@@ -416,6 +416,7 @@ YELLOW_AREA, BLUE_AREA, WHITE_MIN = 640, 550, 120
 
 def scrollbar(im, grid):
     """목록 오른쪽 스크롤 막대 → dict(top, bottom: 0~1, size, track) 또는 None. grid = 결과의 images[i]["grid"]"""
+    if im.mode != "RGB": im = im.convert("RGB")
     X, s = grid; x = X + (1859 - 1563) * s; w = 6 * s
     if x + w > im.width: return None
     strip = im.resize((1, im.height), Image.BOX, box=(x - w / 2, 0, x + w / 2, im.height)).tobytes()
@@ -426,7 +427,7 @@ def scrollbar(im, grid):
             if run is None: run = [y, y]
             run[1] = y
         elif run and y - run[1] > 3: spans.append(run); run = None
-    spans = [r for r in spans if r[1] - r[0] > 400 * s]
+    spans = [r for r in spans if r[1] - r[0] > 680 * s - 2]    # 온전한 홈은 세 창 크기에서 691~693. 짧으면 가려진 것이라 줄 수를 잘못 셈한다
     if not spans: return None
     a, b = max(spans, key=lambda r: r[1] - r[0]); bright = [y for y in range(a, b + 1) if kind[y] == "B"]
     if not bright or bright[-1] - bright[0] + 1 > len(bright) * 1.1 + 2 or len(bright) < 12 * s: return None
@@ -437,6 +438,7 @@ def scrollbar(im, grid):
 
 def filter_mark(im, grid, bar):
     """정렬·필터 단추의 깔때기 표시 → "off" | "on"(정렬이나 필터를 바꾼 상태) | None(못 읽음)"""
+    if im.mode != "RGB": im = im.convert("RGB")
     refs = _load(); X, s = grid; best = (-1.0,)
     y0 = bar["track"][0] / s - 77 if bar else 140
     for dy in range(-8, 9, 2) if bar else range(-110, 111, 2):
@@ -531,7 +533,7 @@ def _read_one(src, index, skip=(), side=0):
                 if bad: why.append("초상화와 " + "·".join(bad) + "이 다름")
                 if sum(v is not None for v in at.values()) < 2: why.append("등급·속성·열 표시를 읽지 못함")
             c.update(value=v, value_score=round(vs, 3), value_margin=round(vm, 3), value_info=info)
-            c["id_sure"] = bool(r["id"]) and r["kind"] != "work" and top[0] >= ID_SCORE and c["margin"] >= ID_MARGIN and not bad
+            c["id_sure"] = not why                  # 가림·초상화·속성까지 통과. 돌파만 따로 묻는다
             if vw: why.append(vw)
             if not why: c["id"] = r["id"]
             else: c["reason"] = " / ".join(why); c["crop"] = _thumb(im, card)
@@ -579,12 +581,13 @@ class Layout:
             if item is not None: new["ask"].append((r + shift, c, item))
         new["empty"] = {(r + shift, c) for r, c in empty}
         if not new["pos"] and not new["ask"]: return
+        fresh = dict(new, pos=new["pos"].copy(), ask=new["ask"][:], empty=new["empty"].copy())
         rest = []
         for p in self.parts:
             off = {(p["pos"][i][0] - new["pos"][i][0], p["pos"][i][1] - new["pos"][i][1]) for i in new["pos"].keys() & p["pos"].keys()}
             if p["fixed"] and new["fixed"]: off.add((0, 0))
             if not off: rest.append(p); continue
-            if len(off) > 1: rest = []; self.epoch += 1; break                       # 정렬이 바뀜: 자리만 새로 시작(값은 그대로)
+            if len(off) > 1: rest = []; new = fresh; self.epoch += 1; break          # 정렬이 바뀜: 이번 그림만 남긴다
             dr, dc = off.pop(); a, b = (p, new) if p["fixed"] or not new["fixed"] else (new, p)      # b를 a의 자리로 옮긴다
             if a is new: dr, dc = -dr, -dc
             a["pos"].update({i: (r + dr, c + dc) for i, (r, c) in b["pos"].items() if i not in a["pos"]}); a["ask"] += [(r + dr, c + dc, it) for r, c, it in b["ask"]]; a["empty"] |= {(r + dr, c + dc) for r, c in b["empty"]}; new = a
@@ -595,6 +598,7 @@ class Layout:
         p = next((p for p in self.parts if p["fixed"]), None)
         if not p: return False
         at = set(p["pos"].values()) | {(r, c) for r, c, _ in p["ask"]}; r, c = max(at)
+        if self.rows >= 2 and max(q for _, q in at) - min(q for _, q in at) != 5: return False
         return r == self.rows - 1 and all((r, x) in p["empty"] for x in range(c + 1, max(q for _, q in at) + 1))
 
     def missing(self):
@@ -603,6 +607,7 @@ class Layout:
         if not p: return None
         at = set(p["pos"].values()) | {(r, c) for r, c, _ in p["ask"]}; cols = [c for _, c in at]; rows = {r for r, _ in at}; end = max(at)
         holes = sum((r, c) not in at and not (r == self.rows - 1 and (r, c) > end) for r in rows for c in range(min(cols), max(cols) + 1))
+        if self.rows >= 2: holes += max(0, 6 - (max(cols) - min(cols) + 1)) * sum(r < self.rows - 1 for r in rows)
         return [r for r in range(self.rows) if r not in rows], holes
 
     def lines(self):
@@ -614,7 +619,9 @@ class Layout:
 
     def wants(self, sure, once):
         """본 줄마다 그림이 몇 장 더 필요한지: 다 확정이면 0, 한 번씩은 읽었으면 1, 못 읽은 칸이 있으면 2"""
-        p = next((p for p in self.parts if p["fixed"]), None); lines, n = self.lines(); a = min((c for _, c in p["pos"].values()), default=0) if p else 0
+        p = next((p for p in self.parts if p["fixed"]), None); lines, n = self.lines()
+        if not p: return {}
+        a = min([c for _, c in p["pos"].values()] + [c for _, c, _ in p["ask"]])
         return {r: max(0 if i in sure or i is None and (r, a + c) in p["empty"] else 1 if i in once else 2 for c, i in enumerate(ids + [None] * (n - len(ids)))) for r, ids in lines.items()}
 
     def settled(self, item, values):
@@ -638,17 +645,22 @@ def read(images):
     def ask(c, reason):
         unsure.append(dict(image=c["image"], box=c["box"], reason=reason, value=c["value"], id_sure=bool(c.get("id_sure")),
                            guesses=[{**label(g["id"]), "score": g["score"]} for g in c.get("guesses", [])], crop=c.get("crop")))
-    lay = Layout()
+    who = lambda c: c["id"] or (c["guesses"][0]["id"] if c.get("id_sure") else None)
+    lay = Layout(); twice = set()
     for p in pics:
+        n = collections.Counter(who(c) for c in p["cells"] if c["state"] != "cut")
+        twice |= {i for i in n if i and n[i] > 1}
+    for p in pics:
+        for c in p["cells"]:
+            if c["state"] != "cut" and who(c) in twice:       # 같은 캐릭터는 한 장에 한 번뿐이다: 어느 쪽이 맞는지 모르니, 다른 사진의 것까지 모두 묻는다
+                c.update(id=None, id_sure=False, reason="한 사진에 같은 캐릭터가 두 번 나옴", crop=c.get("crop") or _crop_again(images, c))
         lay.add([(c["guesses"][0]["id"] if c.get("id_sure") else None, c["row"], c["col"], None if c["id"] else c) for c in p["cells"] if c["state"] != "cut"])
         for c in p["cells"]:
             if c["state"] == "cut": cut.append(dict(image=c["image"], box=c["box"], row=c["row"], col=c["col"]))
             elif c["id"] and c["state"] != "known": seen.setdefault(c["id"], []).append(c)
     values = {}
     for i, cs in seen.items():
-        per = [c["image"] for c in cs]
         if len({c["value"] for c in cs}) > 1: why = "사진마다 값이 다름: " + ", ".join(map(str, sorted({c["value"] for c in cs})))
-        elif len(set(per)) < len(per): why = "한 사진에 같은 캐릭터가 두 번 나옴"
         else: values[i] = cs[0]["value"]; continue
         for c in cs: c["crop"] = _crop_again(images, c); ask(c, why)
     for p in pics:

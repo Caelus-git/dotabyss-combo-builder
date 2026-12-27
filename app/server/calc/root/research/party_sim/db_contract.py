@@ -40,8 +40,15 @@ def actor_values(p,values,label):
         raise Unsupported(('actor input',label)) from e
 
 
+@lru_cache(None)
+def main_stat():
+    """member -> mean of the main stat of his weapon type above the minimum of loadout.csv."""
+    extra = {r['job']:int(r['value']) for r in rows('db_gear2') if r['code']=='atk'}
+    return MappingProxyType({int(r['character_id']):extra[r['weapon_type']] for r in rows('character')})
+
+
 @lru_cache(2048)
-def equipment(ids,mode,crit,weapons):
+def equipment(ids,mode,crit,weapons,gear2=False):
     """Hash and execute the same per-member numbers, including explicit zero."""
     by_id = dict(weapons)
     custom = crit is not None
@@ -52,6 +59,10 @@ def equipment(ids,mode,crit,weapons):
             atk,rate,profile,source,grade = row
             reason = f'loadout.csv / {profile} / {grade} / {source}'
             status = 'assumption'
+            if gear2:
+                atk += main_stat()[i]
+                rate = 0                              # the +10 % for everybody stood for the options
+                reason += ' / gear2'
         elif mode=='auto':
             atk,rate,status,reason = 0,0,'unsupported','missing auto loadout / unequipped diagnostic'
         else:
@@ -128,7 +139,7 @@ HONOURED = (
     'db_humena_dodge','db_nina_dodge','db_vespera_shock','db_vespera_crit','db_vespera_staff',
     'db_update_hz','db_entry_cleanse','db_enemy_traits','db_assist_bonus','db_break_mana',
     'db_building','db_armor','db_rank','db_pre_battle','db_pre_battle_shift','db_orb_delay',
-    'db_boss_buffs','db_incoming','db_standing','db_heal_follow','db_end_window','db_fc_place')
+    'db_boss_buffs','db_incoming','db_standing','db_heal_follow','db_end_window','db_fc_place','boss_tab','tab_strength','tab_hand','tab_walk','late_death','kill_mana','jam','gear2','main_group','main_heart','add_seat','boss_level','cast_safe','armour','hit_rules','bond','heal_atk','crest_stats','burn_hurt','foe_rules','aim_rules')
 
 # Every other field, by reason. A boss fight either rejects it or runs as if it were at its default.
 _NOT_HONOURED = {
@@ -197,7 +208,7 @@ def validate(p,s,opt,pattern):
         require(type(n) is int and n<=20,'initial crest',i)
     for i,a,b in s.absences+s.fallen:
         require(i in p.ids and 0<=number(a)<number(b),'absence',i)
-    return equipment(p.ids,s.equipment,s.equipment_crit,tuple((i,v) for i,v in opt.weapons))
+    return equipment(p.ids,s.equipment,s.equipment_crit,tuple((i,v) for i,v in opt.weapons),s.gear2)
 
 
 class StateEvents:

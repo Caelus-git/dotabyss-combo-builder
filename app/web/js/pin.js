@@ -2,6 +2,7 @@
 // `slot` keeps the full height in the page and only the box inside it is taken out. So nothing on the page moves when
 // it changes, and where it changes depends on the scroll position alone: no flicker at the border.
 
+let owner;                          // whose page is shown: two of them have such a part
 const GAP = 12;                     // between the pinned part and the title of a party
 
 export function pin(el, slot, box, after) {
@@ -18,9 +19,11 @@ export function pin(el, slot, box, after) {
     const full = slot.getBoundingClientRect().height;
     if (!full) {                                  // the other page is shown
       edge = 0; on = false;
-      el.style.minHeight = root.style.scrollPaddingTop = "";
+      el.style.minHeight = "";
+      if (owner === el) root.style.scrollPaddingTop = "";
       return;
     }
+    owner = el;
     slot.dataset.height = `${full}px`;
     small(true);
     edge = box.getBoundingClientRect().bottom;

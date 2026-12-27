@@ -12,13 +12,14 @@ import contract
 SCHEMA = 1
 FILES = ("profile.json","profile.bak.json")
 LOCKED = 6          # seconds that another program may keep the roster at the start
-VIEW = dict(mode="idle",crystal="붕괴",length=60)
+VIEW = dict(mode="idle",crystal="붕괴",length=60,boss=contract.BOSSES[0],level=None,boss_levels={})
 
 
 def atomic(path,text):
     temp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        with temp.open("w",encoding="utf-8") as stream:
+        binary = isinstance(text,bytes)
+        with temp.open("wb" if binary else "w",encoding=None if binary else "utf-8") as stream:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
@@ -63,17 +64,22 @@ def patient(action,seconds):
 
 
 def fresh():
-    return dict(schema=SCHEMA,owned=[],breakthrough_mode="custom",breakthroughs={},scanned=False,tracked_gear=[],check=[],
+    return dict(schema=SCHEMA,owned=[],breakthrough_mode="custom",breakthroughs={},scanned=False,tracked_gear=[],check=[],affection=min(contract.AFFECTION),
                 void_unlocked=False,view=dict(VIEW))
 
 
 def clean_view(view):
     view = view if isinstance(view,dict) else {}
+    level = lambda n:type(n) is int and 0<n<1000        # which ones there are, only the calculator knows: contract.levels()
+    here = view.get("boss_levels") if isinstance(view.get("boss_levels"),dict) else {}
     if view.get("length")==180:         # an older version had this card too
         view = dict(view,length=120)
     return dict(mode=view.get("mode") if view.get("mode") in contract.MODES else VIEW["mode"],
                 crystal=view.get("crystal") if view.get("crystal") in contract.CRYSTALS else VIEW["crystal"],
-                length=view.get("length") if view.get("length") in contract.LENGTHS else VIEW["length"])
+                length=view.get("length") if view.get("length") in contract.LENGTHS else VIEW["length"],
+                boss=view.get("boss") if view.get("boss") in contract.BOSSES else VIEW["boss"],
+                level=view["level"] if level(view.get("level")) else None,          # of the characters, for every boss; None: the usual mean
+                boss_levels={b:here[b] for b in contract.BOSSES if level(here.get(b))})
 
 
 def parse(data):
@@ -96,6 +102,7 @@ def parse(data):
     return dict(schema=SCHEMA,owned=sorted(set(owned)),breakthrough_mode=mode,breakthroughs=values,
                 scanned=data.get("scanned") is True,         # only for the name of a button
                 tracked_gear=sorted(set(gear)),
+                affection=data["affection"] if type(data.get("affection")) is int and data["affection"] in contract.AFFECTION else min(contract.AFFECTION),
                 check=sorted({i for i in check if type(i) is int}) if isinstance(check,list) else [],
                 void_unlocked=data.get("void_unlocked",False),view=clean_view(data.get("view")))
 
@@ -121,20 +128,25 @@ class Profile:
             self.notice = dict(code="restored_backup",file=kept)
         else:
             saved = self._salvage(kept)
-            self._set_aside(self.backup)
-            self.notice = dict(code="salvaged" if saved["owned"] else "roster_lost",file=kept)
+            kept_backup = self._set_aside(self.backup)
+            if not saved["owned"] and kept_backup:
+                earlier = self._salvage(kept_backup)
+                if not kept or earlier["owned"]:
+                    saved = earlier
+            self.notice = dict(code="salvaged" if saved["owned"] else "roster_lost",file=kept or kept_backup)
         atomic(self.path,json.dumps(saved,ensure_ascii=False))
         return saved
 
     @staticmethod
-    def _read(path,seconds=LOCKED):
+    def _read(path,seconds=LOCKED,raw=False):
         """None: there is no file, or a damaged one. Locked: it could not be read."""
         try:
             data = patient(path.read_bytes,seconds)
         except FileNotFoundError:
             return None
         try:
-            return parse(json.loads(data.decode("utf-8")))
+            parsed = parse(json.loads(data.decode("utf-8-sig")))
+            return data if raw else parsed
         except (ValueError,KeyError,TypeError):
             return None
 
@@ -169,6 +181,9 @@ class Profile:
             part = re.search(r'"tracked_gear"\s*:\s*\[([^\]{}]*)',text)
             if part:
                 result["tracked_gear"] = sorted(set(re.findall(r'"(\w+)"',part[1])) & set(contract.TRACKED))
+            part = re.search(r'"affection"\s*:\s*(\d+)\b',text)
+            if part and int(part[1]) in contract.AFFECTION:
+                result["affection"] = int(part[1])
             result["void_unlocked"] = bool(re.search(r'"void_unlocked"\s*:\s*true',text))
         return result
 
@@ -197,13 +212,14 @@ class Profile:
                 raise ValueError("breakthroughs")
             data["breakthroughs"] = {**{k:v for k,v in self.data["breakthroughs"].items() if int(k) not in self.known},
                                      **{str(k):values[k] for k in sorted(values)}}
-        for field in ("breakthrough_mode","scanned","check","void_unlocked","view"):
+        for field in ("breakthrough_mode","scanned","check","affection","void_unlocked","view"):
             if field in changes:
                 data[field] = changes[field]
         data = parse(data)
         if data!=self.data:
-            if self._read(self.path,1):         # locked: not saved, the window tries again
-                atomic(self.backup,self.path.read_text(encoding="utf-8"))
+            previous = self._read(self.path,1,raw=True)         # locked: not saved, the window tries again
+            if previous is not None:
+                atomic(self.backup,previous)
             atomic(self.path,json.dumps(data,ensure_ascii=False))
             self.data = data
             self.rev += 1

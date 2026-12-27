@@ -12,32 +12,37 @@ export function applyScan(app, found, last = null) {
   const undo = last?.undo ?? app.memory([...people.keys()], app.way), before = last?.before ?? new Set(app.owned), seen = new Set();
   const said = new Map([...Object.entries(last?.values ?? {}).map(([id, n]) => [Number(id), String(n)]), ...(last?.unsure ?? []).map(u => [u.id, `?${u.value}`])]);
   const handled = last?.handled ?? new Set(), cards = found.cards.filter(c => !handled.has(c.crop));
+  const value = id => JSON.stringify([app.owned.has(id), app.stages.get(id), app.check.has(id)]);
+  const corrected = new Set(last?.corrected);
+  for (const [id, was] of last?.applied ?? []) if (value(id) !== was) corrected.add(id);
   app.way = "custom";
   app.scanned = true;
   for (const [key, n] of Object.entries(found.values)) {
     const id = Number(key);
     seen.add(id);
-    if (said.get(id) === String(n)) continue;
+    if (corrected.has(id) || said.get(id) === String(n)) continue;
     app.owned.add(id);
     app.stages.set(id, n);
     app.check.delete(id);
   }
   for (const {id, value, crop} of found.unsure) {
     seen.add(id);
-    if (said.get(id) === `?${value}`) continue;
+    if (corrected.has(id) || said.get(id) === `?${value}`) continue;
     app.owned.add(id);
     if (value !== null) app.stages.set(id, value);
     else if (!before.has(id)) app.stages.delete(id);
     app.check.add(id);
     if (crop) app.crops.set(id, crop); else app.crops.delete(id);
   }
-  const missing = [...before].filter(id => !seen.has(id) && app.owned.has(id)), gone = found.complete ? missing : [];
+  const missing = [...before].filter(id => !corrected.has(id) && !seen.has(id) && app.owned.has(id)), gone = found.complete ? missing : [];
   for (const id of gone) { app.owned.delete(id); app.check.delete(id); }
   // Everything was seen, but some cards could not be named: they may be exactly the missing ones.
   if (!found.complete && found.seen_all && found.filter === "off" && cards.length)
     for (const id of missing) { app.check.add(id); app.crops.delete(id); }
   app.touched();
-  return {...found, cards, handled, before, read: seen.size, fresh: [...seen].filter(id => !before.has(id)), gone, undo};
+  const applied = new Map(last?.applied);
+  for (const id of people.keys()) applied.set(id, value(id));
+  return {...found, cards, handled, before, applied, corrected, read: seen.size, fresh: [...seen].filter(id => !before.has(id)), gone, undo};
 }
 
 // The rows that are missing, drawn like the list in the game: the row above, the empty places, the row below.
@@ -45,14 +50,14 @@ export function applyScan(app, found, last = null) {
 const face = id => id === null ? h("span.nobody", {"aria-hidden": "true"}, "?") :
   h("span", {title: people.get(id).name}, portrait(id, 40), h("span.sr", people.get(id).name));
 export function spots(s, over = false) {
-  const columns = s.columns || Math.max(6, ...(s.near ?? []).map(n => Math.max(n.above.length, n.below.length, n.row.length)));
+  const columns = s.columns || Math.max(6, ...(s.near ?? []).map(n => Math.max(n.above?.length ?? 0, n.below?.length ?? 0, n.row?.length ?? 0)));
   const wide = el => { el.style.setProperty("--columns", columns); return el; };       // a style attribute is not allowed here
-  const line = ids => h("div.line", ids.map(face)), skip = off => off > 1 ? h("p.skip", {"aria-hidden": "true"}, "⋮") : null;
-  return (s.near ?? []).filter(n => n.kind === "again" || n.below.length || over || s.bottom).map(n => wide(h("li.spot", {class: n.kind},
+  const line = ids => h("div.line", (ids ?? []).map(face)), skip = off => off > 1 ? h("p.skip", {"aria-hidden": "true"}, "⋮") : null;
+  return (s.near ?? []).filter(n => n.kind === "again" || n.below?.length || over || s.bottom).map(n => wide(h("li.spot", {class: n.kind},
     n.kind === "again" ? [line(n.row), h("p", T.scan.pause)] : [
-      n.above.length ? line(n.above) : h("p", T.scan.top), skip(n.above_off),
+      n.above?.length ? line(n.above) : h("p", T.scan.top), skip(n.above_off),
       h("div.miss", Array.from({length: columns * Math.min(n.count, 2)}, () => h("i")), h("b", n.count > 1 ? fmt(T.scan.missedRows, {n: n.count}) : T.scan.missedRow)),
-      skip(n.below_off), n.below.length ? line(n.below) : h("p", T.scan.bottom)])));
+      skip(n.below_off), n.below?.length ? line(n.below) : h("p", T.scan.bottom)])));
 }
 
 export function createScan(app) {
@@ -104,15 +109,23 @@ export function createScan(app) {
     if (focus) document.getElementById("scanned-title").focus({preventScroll: true});
   }
   function card(c) {
-    const drop = () => { summary.handled.add(c.crop); summary.cards = summary.cards.filter(x => x !== c); draw(); };
+    const drop = () => {
+      const at = summary.cards.indexOf(c);
+      if (c.crop) summary.handled.add(c.crop);
+      summary.cards.splice(at, 1);
+      draw();
+      const next = box.querySelectorAll(".cards .card")[at];
+      (next?.querySelector("button") ?? box.querySelector("#scanned-title")).focus({preventScroll: true});
+    };
     return h("div.card", c.crop ? h("img", {src: c.crop, alt: T.scan.crop}) : null,
       h("div", c.guesses.map(id => h("button.quiet.guess", {type: "button", "data-id": id, onclick: () => {
         if (c.value !== null) app.stages.set(id, c.value);
+        else if (!app.owned.has(id)) app.stages.delete(id);
         if (c.crop) app.crops.set(id, c.crop);
         app.owned.add(id);
         app.check.add(id);
-        drop();
         app.touched();
+        drop();
       }}, portrait(id, 40), people.get(id).name)), h("button.quiet", {type: "button", "data-do": "nobody", onclick: drop}, T.scan.nobody)));
   }
 
@@ -188,8 +201,15 @@ export function createScan(app) {
     const top = h("li", h("span.box", icon("check")), T.scan.top), bottom = h("li", h("span.box", icon("check")), T.scan.bottom);
     const why = h("p.why", {role: "status"});
     const end = h("button.primary", {type: "button", "data-do": "finish", onclick: () => {
+      const id = live?.id;
+      if (!id) return;
       end.disabled = true;
-      if (live?.id) post("scan/finish", {id: live.id}).catch(() => {});
+      post("scan/finish", {id}).catch(() => {
+        if (live?.dialog !== dialog || live.id !== id) return;
+        end.disabled = false;
+        why.textContent = T.scan.broken;
+        why.classList.add("bad");
+      });
     }}, T.scan.finish);
     const again = h("button.primary", {type: "button", "data-do": "again", hidden: true, onclick: () => { dialog.close(); game(); }}, T.scan.again);
     const how = h("ol.how", {hidden: !!from}, [T.scan.how1, T.scan.how2, T.scan.how3].map(t => h("li", t))), help = h("p", {hidden: !from}, T.scan.goOnHelp);
@@ -288,13 +308,17 @@ export function createScan(app) {
       message.classList.toggle("bad", bad);
       clear.hidden = !files.length;
       input.disabled = clear.disabled = reading;
+      choose.classList.toggle("off", reading);
       read.disabled = reading || !files.length;
     }
     function add(more) {
       if (reading) return;
-      const good = more.filter(f => KINDS.includes(f.type) && f.size > 0 && f.size <= BYTES), room = [];
+      const good = more.filter(f => KINDS.includes(f.type) && f.size > 0), room = [];
       let size = files.reduce((n, f) => n + f.size, 0);
-      for (const f of good) if (files.length + room.length < MOST && (size += f.size) <= ALL) room.push(f);
+      for (const f of good) if (f.size <= BYTES && files.length + room.length < MOST && size + f.size <= ALL) {
+        size += f.size;
+        room.push(f);
+      }
       files = [...files, ...room];
       say(good.length < more.length ? T.scan.notPicture : room.length < good.length ? T.scan.tooLarge : "");
     }
@@ -304,7 +328,8 @@ export function createScan(app) {
       if (got.length) add(got); else if (!reading) say(T.pictures.noPaste);
     });
     say();
-    open("pictures", dialog, s => say(fmt(T.pictures.reading, {n: Math.min((s.done ?? 0) + 1, s.total), max: s.total}), false),
+    open("pictures", dialog, s => say(s.total === 0 ? T.pictures.sending :
+      fmt(T.pictures.reading, {n: Math.min((s.done ?? 0) + 1, s.total), max: s.total}), false),
       text => { reading = false; say(text); });
   }
 

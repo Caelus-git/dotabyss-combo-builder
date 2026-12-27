@@ -33,7 +33,9 @@ export function createChoice(app, choose) {
     picture, h("div.choice-body", name, note, h("div.levels-grid", buttons)));
   const isOpen = () => el.matches(":popover-open");
   el.addEventListener("beforetoggle", e => { if (e.newState === "closed") closed = [id, performance.now()]; });
-  addEventListener("scroll", () => { if (isOpen()) place(); }, {passive: true});
+  const reposition = () => { if (isOpen()) place(); };
+  addEventListener("scroll", reposition, {passive: true});
+  addEventListener("resize", reposition);
 
   function place() {                        // beside its card, inside the window
     const a = tile.getBoundingClientRect(), b = el.getBoundingClientRect();

@@ -37,11 +37,15 @@ from pathlib import Path
 from statistics import fmean
 from time import monotonic
 
+import carriers
+
 HERE = Path(__file__).resolve().parent
-ROOT = '../detect/s7/regen_run_d4/root'     # engine + simulator + their data, relative to this folder. The published ledger is made with it
+ROOT = '../detect/s7/regen_run_b11/root'     # engine + simulator + their data, relative to this folder. The published ledger is made with it
 if (HERE/'root/research/detect/engine.py').is_file():     # a bundle carries its own
     ROOT = 'root'
+CARRIERS = str(HERE/'carriers_main.json')       # who gains most by which ticked weapon that the simulator leaves over, measured on ROOT
 SCHEMA = 1
+BONDS = 5, 10               # affection points of everybody that a request can name (15 and 30 hearts), the first without the field. The app reads this
 SEARCH_LENGTH = 60
 FINAL_VOTE = 1000           # searches and the published ledger use votes below this
 HOLDER_VOTE = 2000          # votes that choose the holders of ticked items, never those of the final
@@ -51,13 +55,14 @@ DEF_DOWN_LOSS = 5           # %, the most that the party of this card may lose. 
 # The first of a list is worth showing next to the others of it, not the other way round
 MOB, MOB_ALL = (1300008, 1200017), (1300037,)
 LAST_SEAT = 1300014         # stands behind the other member of the reserve: on the fifth seat this one would join force chains by hand (user, 2026-12-23)
+LATE = 1300056              # stands last in the core: only this chain hits after the debuff of the crystal (user, EQUIPMENT_CRITERIA P7)
 ASSAULT_VOTE = 3000         # votes that only measure a loss: assault card with ticked items, survival cards
 FIGHT_COST = {60: 1., 120: 2., 180: 3.2}    # S7_KO.md, fight time against 60 s
 TICK = .4
 RUST_GAIN = 30              # native fights against Python, one thread each (rust_sim/PORT_KO.md)
-# Keyword arguments of the engine's Formation. One charger in the assist row is enough: two lost up to 6.5 % at 120 / 180 s
-# and never won (detect/s7/S7_KO.md).
-RULES = dict(duty=1)
+# Keyword arguments of the engine's Formation. duty = how many assists who give mana have to stand in the row: none, the fights decide. An account that owns only
+# エミリー or チィ may be better without (manual 붕괴, orch_check/g109_duty.log, out/t4/d21/duty_main.log). The engine then starts with one of them and without any as well.
+RULES = dict(duty=0)
 SELF_CHECK = 12
 BROAD_GAIN, BROAD_WINS, BROAD_LOST = 5, 4, 1        # %, boss patterns: the second of two equal parties is the first place alone if it is better by more
                             # than that against as many, and worse by more than that against no more (user, 2026-12-23)
@@ -101,6 +106,7 @@ class Budget:
     free: int           # parties outside the placement rules that are tried for the audit
     plan: dict          # 60 or 120 (also 180) -> stage -> usual fights: always, per owned member, with any tick, per tick.
                         # For the progress bar only, fitted to the clock (out/t4/planfit.py): repeated fights cost nothing
+    last: int = 0       # ticked items: best one-slot changes of the first finalist that try their holders too
 
 
 REPEATS = 2                 # how often the end is done again because a swap party beat the first place
@@ -114,7 +120,7 @@ BUDGETS = {
                            120: dict(screen=(300,), climb=(0, 150), order=(300,), carry=(600,), final=(5500, 0, 500, 3500), after=(250,), mantle=(72,))}),
     'rust': Budget(starts=60, keep=16, climbs=6, rough=(1, 1, 3), explore=5000, climb=60000, chunk=48, race=(1, 5, 21), look=(3, 9, 21), pairs=150, deep=8, wild=16, layouts=3,
                    order=4, order_race=(1, 5, 21), carry=16, again=8, local=24000, final=4, near=16, reach=12, tries=((1, 12), (3, 5), (9, 1)), careful=((1, 12), (3, 5), (9, 3), (21, 1)), sure=10, fit=51, branches=6, share=25, turn=12, votes={60: 101, 120: 101, 180: 101},
-                   assault=60, assault_votes=33, survive=(240, 5, True, 101), free=60,
+                   assault=60, assault_votes=33, survive=(240, 5, True, 101), free=60, last=24,
                    plan={60: dict(screen=(500,), climb=(0, 1700), order=(3000,), final=(3000, 0, 9000, 3000), after=(17100, 0, 0, 5200), mantle=(30,)),
                          120: dict(screen=(500,), climb=(0, 1050), order=(500,), carry=(10000, 430), final=(4500, 0, 3500, 3500), after=(15500, 0, 0, 3300), mantle=(30,))}),
 }
@@ -210,15 +216,60 @@ def store_data(e, path):
 
 
 # ---------------------------------------------------------------- fights
-def start_worker(root, args, key, prepared):
-    """Initializer of every worker. Refuses to fight under another setting than the parent (effects, account, backend)."""
+def points(bond):
+    """Every main card of this process is fought with so many affection points. Before init_worker and run_key: these read the scenarios, so a worker with
+    other points is refused, and ledger, store and fights in memory never mix the two."""
+    rules = importlib.import_module('main_rules')
+    plain = getattr(rules.main_card, 'func', rules.main_card)
+    rules.main_card = plain if bond == BONDS[0] else partial(plain, bond=bond)      # the simulator's own card has the first
+
+
+def start_worker(root, args, key, prepared, bond=None):
+    """Initializer of every worker. Refuses to fight under another setting than the parent (effects, account, backend, affection). bond: see points()."""
     package()
     e = load_engine(root)
+    if bond:
+        points(bond)
     if prepared:
         give_data(e, prepared)
     e.init_worker(*args)        # it also ends the worker when the app kills this program
     if e.run_key(e._run) != key:
         raise RuntimeError('worker settings differ from the parent')
+
+
+@lru_cache(200_000)
+def _suited(team, mode, ref):
+    import profiles
+    e = sys.modules['engine']
+    p, way = e.party(team), f'{team.crystal}|{mode}'
+    return carriers.carried(p, {i: x for i, x in profiles.resolve(e._run.account).items() if i in p.ids}, e.bsc.PATTERNS[0], (way,), CARRIERS)
+
+
+def suited(team, basis):
+    """The party as it fights: with the holders it names, else those of the simulator and the ticked weapons that it leaves over with the one who
+    gains most (carriers.py). The same object where that changes nothing, so every fight of an account without those ticks stays what it was."""
+    e = sys.modules['engine']
+    if isinstance(team, e.HeldTeam) or not set(carriers.ITEMS) & set(e._run.gear or ()):
+        return team
+    new = _suited(team, basis.mode, id(e.adapter()))
+    return e.hold(team, new) if new else team       # this very object: the cache may know an equal one
+
+
+def holder_lists(job):
+    """The engine's holder_options. The first is the one that the party fights with when it names none."""
+    e, t = sys.modules['engine'], suited(*job)
+    some = e.holder_options(job)
+    return tuple(dict.fromkeys([tuple(map(tuple, t.holders)), *some])) if t is not job[0] else some
+
+
+def ready(job):
+    """The job as the simulator gets it."""
+    t, basis, draws = job
+    return sys.modules['engine'].seeded((suited(t, basis), basis, draws))
+
+
+def python_rows(job):
+    return sys.modules['engine'].pattern_rows(ready(job))
 
 
 PIECE = 24                  # most fights in one message to a Rust worker
@@ -237,7 +288,7 @@ def mantle_rows(job):
     out = []
     for k, end, seed in draws:
         scenario = e.fight_scenario(basis, end)
-        g = e.bsc.BossFight(e.party(t), scenario, seed, e.bsc.PATTERNS[k], e._run.cfg, opt)
+        g = e.bsc.BossFight(e.party(suited(t, basis)), scenario, seed, e.bsc.PATTERNS[k], e._run.cfg, opt)
         window = float(getattr(scenario, 'db_end_window', 0))
         gain, ended = Counter(), [float('-inf')]
         chain_done, credit_clip = g.chain_done, g.credit_clip
@@ -286,22 +337,22 @@ def start_native(folder, name, *args):
 def native_rows(job):
     """[(damage,)] of a job, and why fights of it went back to Python."""
     before = Counter(_native.fallback)
-    rows = _native.boss_batch([sys.modules['engine'].seeded(job)])[0]
+    rows = _native.boss_batch([ready(job)])[0]
     return [(row[0],) for row in rows], Counter(_native.fallback)-before
 
 
 def native_heals(job):
     """native_rows with (R, H per minute) of every healer: [(damage, rates)]."""
     before = Counter(_native.fallback)
-    rows = _native.boss_batch([sys.modules['engine'].seeded(job)])[0]
+    rows = _native.boss_batch([ready(job)])[0]
     return [row[:2] for row in rows], Counter(_native.fallback)-before
 
 
 class PythonBackend:
     """Worker processes, one account."""
-    def __init__(self, e, run, workers, root, prepared, start=start_worker, first=()):
+    def __init__(self, e, run, workers, root, prepared, start=start_worker, first=(), last=()):
         self.e, self.name, self.size, self.restarted = e, 'python', 2*workers, None
-        self.make = lambda n: ProcessPoolExecutor(n, initializer=start, initargs=(*first, root, e.worker_args(run), e.run_key(run), prepared))
+        self.make = lambda n: ProcessPoolExecutor(n, initializer=start, initargs=(*first, root, e.worker_args(run), e.run_key(run), prepared, *last))
         self.pool = self.make(workers)
         self.warm = [self.pool.submit(e.inventory) for _ in range(workers)]
 
@@ -324,7 +375,7 @@ class PythonBackend:
                 pool = self.pool
                 try:
                     while sent < len(jobs) and sent < k+self.size:
-                        futures[sent] = pool.submit(fn or self.e.boss_rows, jobs[sent])
+                        futures[sent] = pool.submit(fn or python_rows, jobs[sent])
                         sent += 1
                     while not wait([futures[k]], timeout=TICK/2).done:
                         tick()
@@ -336,6 +387,7 @@ class PythonBackend:
                             raise
                         self.restarted = f'{type(error).__name__}: {error}'[:300]
                         pool.shutdown(wait=False, cancel_futures=True)
+                        self.size = 2
                         self.pool = self.make(1)
                     futures, sent = {}, k
                     continue
@@ -357,14 +409,14 @@ class PythonBackend:
 class RustBackend(PythonBackend):
     """Worker processes that fight with the library, one thread each. Preparing a party is Python and takes longer than its
     twelve fights, so threads of one process would wait for it. Refuses unless the library accepts this simulator."""
-    def __init__(self, e, run, workers, folder, root, prepared, runner=None):
+    def __init__(self, e, run, workers, folder, root, prepared, runner=None, last=()):
         self.e, self.fallback, self.given, self.restarted, self.library = e, Counter(), None, None, None if runner else folder
         if runner is None:
             self.runner, self.name = load_native(e, folder)
         else:                   # tests: any object with boss_batch, in this process
             self.runner = self.given = runner(e.adapter(), workers)
             self.name = 'rust-given'
-        self.workers = workers, folder, run, root, prepared
+        self.workers = workers, folder, run, root, prepared, last
         self.pool = None
 
     def works(self):
@@ -373,8 +425,8 @@ class RustBackend(PythonBackend):
     def open(self):
         """After the self-check, so that a refused library starts no processes."""
         if self.given is None:
-            name, (workers, folder, run, root, prepared) = self.name, self.workers
-            super().__init__(self.e, run, workers, root, prepared, start_native, (folder, name))
+            name, (workers, folder, run, root, prepared, last) = self.name, self.workers
+            super().__init__(self.e, run, workers, root, prepared, start_native, (folder, name), last)
             self.name, self.size = name, 3*workers
             self.warm[0].result()       # a library that fails in the workers only
 
@@ -382,7 +434,7 @@ class RustBackend(PythonBackend):
         if self.given is not None:
             for job in jobs:
                 tick()
-                yield fn(job) if fn else self.given.boss_batch([self.e.seeded(job)])[0]
+                yield fn(job) if fn else self.given.boss_batch([ready(job)])[0]
             return
         if fn:
             yield from super().run(jobs, tick, fn)
@@ -419,7 +471,7 @@ class RustBackend(PythonBackend):
     def check(self, team, basis):
         """SELF_CHECK fights again in Python, bit for bit."""
         job = team, basis, tuple(self.e.final_draws(1)[:SELF_CHECK])
-        ours, theirs = self.runner.boss_batch([self.e.seeded(job)])[0], self.e.pattern_rows(self.e.seeded(job))
+        ours, theirs = self.runner.boss_batch([ready(job)])[0], python_rows(job)
         same = [(type(a[0]), a[0]) == (type(b[0]), b[0]) for a, b in zip(ours, theirs)]
         if len(ours) != len(theirs) or not all(same):
             raise NativeRefused(f'{same.count(False)} of {len(theirs)} fights differ from Python')
@@ -430,23 +482,25 @@ class RustBackend(PythonBackend):
 
 
 class Session:
-    """Engine, workers and known fights of one (root, breakthroughs, backend, workers, store). Outlives a request."""
-    def __init__(self, key, root, levels, tracked, backend, workers, store, native, runner, prepared, rules):
+    """Engine, workers and known fights of one (root, breakthroughs, affection, backend, workers, store). Outlives a request."""
+    def __init__(self, key, root, levels, tracked, backend, workers, store, native, runner, prepared, rules, bond):
         self.key, self.audit = key, {}
         e = self.e = load_engine(root)
+        points(bond)
         everybody = e.on_account(e.roster(), None)      # a fight depends only on its ten members, see tests
         ids = [row[0] for row in everybody.entries]
         account = everybody if levels is None else e.on_account(ids, {i: levels.get(i, 0) for i in ids})
         run = e.Run('on', account, gear=e.owned_gear(tracked), **{'charger_'+k: v for k, v in rules.items() if k in ('duty', 'sets')})
         if prepared and not give_data(e, prepared):
             store_data(e, prepared)         # once per version, then the workers have it too
-        self.backend = PythonBackend(e, run, workers, root, prepared) if backend == 'python' else None
+        self.backend = PythonBackend(e, run, workers, root, prepared, last=(bond,)) if backend == 'python' else None
         e.init_worker(*e.worker_args(run))              # this process decides, displays and drives Rust
+        _suited.cache_clear()                           # it goes by the id of the adapter, which may come again
         self.meta, capable = e.inventory()
         self.usable = capable & {row[0] for row in account.entries}
         if backend == 'rust':
             try:
-                self.backend = RustBackend(e, run, workers, native, root, prepared, runner)
+                self.backend = RustBackend(e, run, workers, native, root, prepared, runner, (bond,))
                 form = e.Formation(self.usable, self.meta, e.GEMS[0], **rules)
                 self.backend.check(form.start(), e.Basis(e.GEMS[0], 'idle', SEARCH_LENGTH))
                 self.backend.open()
@@ -454,7 +508,7 @@ class Session:
                 self.audit['backend_refused'] = f'{type(error).__name__}: {error}'[:500]
                 if self.backend:
                     self.backend.close()
-                self.backend = PythonBackend(e, run, workers, root, prepared)
+                self.backend = PythonBackend(e, run, workers, root, prepared, last=(bond,))
         self.account, self.run, self.settings = account, run, e.run_key(run)
         self.settings.pop('account')
         self.version = e.digest(e.VERSION)
@@ -466,8 +520,9 @@ class Session:
             package()
             from precompute.ledger import Ledger
             self.store = Ledger(store)
+            who = dict(carriers=carriers_print()) if set(carriers.ITEMS) & set(run.gear or ()) else {}       # who holds what when the party does not say
             self.context = self.store.context(dict(schema='fast-1', engine=self.version, backend=self.backend.name, tracked_gear=tracked,
-                                                   settings=self.settings))
+                                                   settings=self.settings, **who))
         self.read = set()
         self.given = Counter()          # basis -> fights in known that came from a published ledger
 
@@ -508,7 +563,7 @@ class Session:
 
     def keep(self, basis, team, draws, values):
         self.known[basis][team].update(zip(draws, values))
-        if self.store is not None and not getattr(team, 'holders', ()):     # the ledger has no place for holders
+        if self.store is not None and not isinstance(team, self.e.HeldTeam):     # the ledger has no place for holders
             self.store.add(self.context, self.card(basis), (team.front, team.back, team.assist, team.wind, self.profile(team)),
                            [6*end+k for k, end, _ in draws], [self.e.fight_seed(*d) for d in draws], values)
 
@@ -595,6 +650,11 @@ class Published:
                     patterns=list(e.bsc.PATTERNS), bounds=list(e.BOUNDS))
         return {c for c, d in same.items() if all(json.loads(json.dumps(v)) == d['key'].get(k) for k, v in want.items())}
 
+    @staticmethod
+    def plain(team, basis):
+        """The ledger was fought with the simulator's own holders. Is that how this party fights here?"""
+        return suited(team, basis) is team
+
     def replay(self, basis, team, fights):
         """Bit for bit check of stored fights against this PC."""
         draws = tuple(sorted(fights))[:SELF_CHECK]
@@ -623,7 +683,7 @@ class Published:
                 continue
             if context in trusted:
                 mine = {g: f for g, f in docs.items() if set(g[0]+g[1]+g[2]) <= self.s.usable
-                        and self.s.profile(e.Team(basis.crystal, *g[:4])) == g[4]}
+                        and self.s.profile(e.Team(basis.crystal, *g[:4])) == g[4] and self.plain(e.Team(basis.crystal, *g[:4]), basis)}
                 first = max(mine, key=lambda g: len(mine[g]), default=None)
                 if first and self.replay(basis, e.Team(basis.crystal, *first[:4]), mine[first]):
                     for g, f in mine.items():
@@ -658,7 +718,7 @@ class Feed:
 
     def map(self, fn, jobs):
         if fn in (self.job.e.holder_options, self.job.e.rifle_shots):       # no damage: lists of holders, counts of an effect
-            return self.job.s.backend.run(list(jobs), self.job.tick, fn)
+            return self.job.s.backend.run(list(jobs), self.job.tick, holder_lists if fn is self.job.e.holder_options else fn)
         if fn is not self.job.e.boss_rows:
             raise RuntimeError(f'unexpected job {fn!r}')
         return self.job.fight([(self.wear.get(t, t), b, tuple((k, end, s+self.offset) for k, end, s in ds)) for t, b, ds in jobs])
@@ -701,10 +761,13 @@ def clean(request, known=None):
     levels = {str(int(i)): n for i, n in (request.get('breakthroughs') or {}).items()} if how == 'custom' else {}
     if any(type(n) is not int or not 0 <= n <= 9 for n in levels.values()):
         raise ValueError('breakthroughs are 0..9')
+    bond = request.get('bond', BONDS[0])
+    if type(bond) is not int or bond not in BONDS:
+        raise ValueError(f'bond: {bond}')
     # Named or not, 0 is 0. Members that are not owned do not matter.
     levels = {i: n for i, n in sorted(levels.items()) if n and int(i) in owned}
     return dict(schema=SCHEMA, owned=owned, breakthrough_mode=how, breakthroughs=levels, tracked_gear=tracked,
-                void_unlocked=request['void_unlocked'], mode=mode, crystal=crystal, length=length)
+                void_unlocked=request['void_unlocked'], mode=mode, crystal=crystal, length=length, bond=bond)
 
 
 def any_dealer_may_leave(form):
@@ -717,9 +780,29 @@ def any_dealer_may_leave(form):
     return new
 
 
+def late_last(form):
+    """The same Formation with LATE on the last core seat in every order it gives, so searches never judge her elsewhere."""
+    def push(t):
+        core = t.back[:4]
+        return replace(t, back=(*(i for i in core if i != LATE), LATE, *t.back[4:])) if LATE in core[:-1] else t
+
+    class Late(type(form)):
+        def sort(self, t):              # only shown_chain has one
+            return push(super().sort(t))
+
+        def role_order(self, t):
+            return push(super().role_order(t))
+
+        def orders(self, t, *, both_fronts=True):
+            return (v for v in super().orders(t, both_fronts=both_fronts) if v == push(v))
+    new = copy.copy(form)
+    new.__class__ = Late
+    return new
+
+
 def shown_chain(form):
     """The same Formation with the back orders that a card may show: in the core healers and buffers, then debuffers, unknown,
-    dealers, and LAST_SEAT behind the other member of the reserve (user, 2026-12-23). Its role_order() is the usual one brought into
+    dealers with LATE last, and LAST_SEAT behind the other member of the reserve (user, 2026-12-23). Its role_order() is the usual one brought into
     this order, and its orders() are only those, so the order searches decide inside a class and among the reserves. The climbs keep the engine's own order."""
     order = sys.modules['engine'].ROLE_ORDER
     rank, moved = {i: 0 if i in form.healers | form.subs else order.index(fc) for i, fc in form.fc_roles.items()}, {}
@@ -749,7 +832,7 @@ def shown_chain(form):
             return (v for v in super().orders(t, both_fronts=both_fronts) if v == self.sort(v))
     new = copy.copy(form)
     new.__class__ = Shown
-    return new
+    return late_last(new)
 
 
 class Job:
@@ -885,13 +968,15 @@ class Job:
         e, s, req, b = self.e, self.s, self.req, self.b
         self.books = books(self.opt['ledger'], req['tracked_gear'])
         self.card['versions'] = dict(engine=s.version[:16], fast=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16],
-                                     ledger=ledger_print(self.books), backend=s.backend.name, budget=sha(asdict(b))[:8],
+                                     ledger=ledger_print(self.books), backend=s.backend.name, budget=sha(asdict(b))[:8], carriers=carriers_print(),
                                      rules=self.opt.get('rules', RULES))
         if self.opt['ranker'] is not plain_order:
             self.card['versions']['ranker'] = str(getattr(self.opt['ranker'], 'version', repr(self.opt['ranker'])))
         key = sha([req, self.card['versions'], self.opt['name']])
         if key in RESULTS:
-            return json.loads(RESULTS[key])
+            card = json.loads(RESULTS[key])
+            card['audit'].pop('workers_restarted', None)
+            return card
         audit = self.card['audit']
         audit.update(s.audit, backend=s.backend.name, profile=self.opt['name'])
         unknown = [i for i in req['owned'] if i not in s.usable]
@@ -974,7 +1059,43 @@ class Job:
             known = set(map(role, finalists))
             origin.update((role(t), 'fronts') for t in more if role(t) not in known)
             finalists = firsts([*finalists, *more], role)
+        if self.ticks and b.last:       # the searches fight with the holders of the simulator: a neighbour can be better with its own ones
+            for _ in range(ROUNDS):         # until the best one is the best of its neighbours
+                more = self.beside(cache, basis, finalists, orders)
+                if not more:
+                    break
+                known = set(map(role, finalists))
+                origin.update((role(t), 'neighbour') for t in more if role(t) not in known)
+                finalists = firsts([*finalists, *more], role)
         return self.final(finalists, basis, cache, wide, orders, origin)
+
+    def beside(self, cache, basis, finalists, orders):
+        """The best one-slot change of the best finalist, both with their best holders. Nothing when this party was looked at before."""
+        b, before, notes = self.b, self.asked[self.stage], self.card['audit'].setdefault('beside', [])
+        held, draws = self.cache(HOLDER_VOTE, self.wear), self.e.final_draws(self.fitting.n)
+        held.ensure(finalists, basis, draws)
+        best = self.canon(max(finalists, key=lambda t: self.score(held, basis, t, self.fitting.n)))
+        if any(x['first'] == asdict(best) for x in notes):
+            return []
+        last = b.last//3 if notes else b.last       # the first round finds most of it
+        near = [t for t in dict.fromkeys([*self.neighbours(best, basis), *self.reseated(best)]) if self.fits(t)]
+        for votes, stay in (b.race[0], 3*last), (b.race[1], last):
+            cache.ensure(near, basis, self.e.final_draws(votes))
+            near = sorted(near, key=lambda t: (-self.score(cache, basis, t, votes), repr(t)))[:stay]
+        more = self.dressed(cache, basis, near, [], orders, replace(b, near=last, final=1)) if near else []
+        notes.append(dict(first=asdict(best), tried=len(near), asked=self.asked[self.stage]-before))
+        return more
+
+    def reseated(self, t):
+        """One-slot changes of the back together with one move between the seats of the chain and the last ones: the newcomer comes into the chain
+        and somebody of it takes the free last seat, or somebody from a last seat moves up and the newcomer sits there."""
+        lane = [i for i in self.form.lanes['back'] if i not in t.ids]
+        for r in range(4, len(t.back)):
+            for k, new in product(range(4), lane):
+                for up, down in (new, t.back[k]), (t.back[r], new):
+                    back = list(t.back)
+                    back[k], back[r] = up, down
+                    yield self.canon(replace(t, back=tuple(back)))
 
     def turned(self, basis, best, found):
         """The other number of fronts than the first place has, climbed for itself: from the first place with one front member more and one
@@ -1039,8 +1160,8 @@ class Job:
     # -- candidates
     def formation(self, **kw):
         """The engine's rules. `rules` goes to the engine as it is, for example the number of chargers it demands."""
-        return self.e.Formation(set(self.req['owned']) & self.s.usable, self.s.meta, self.req['crystal'],
-                                **self.opt.get('rules', RULES), **kw)
+        return late_last(self.e.Formation(set(self.req['owned']) & self.s.usable, self.s.meta, self.req['crystal'],
+                                          **self.opt.get('rules', RULES), **kw))
 
     def starts(self):
         """{party: where it came from}, canonical back order, only the least relaxed ones."""
@@ -1382,7 +1503,7 @@ class Job:
 
     def lifts(self, basis, teams):
         """{party: damage with the best holders found by a short look / with those of the simulator}, {party: both lists}."""
-        self.lists.update(zip(teams, self.s.backend.run([(t, basis) for t in teams], self.tick, self.e.holder_options)))
+        self.lists.update(zip(teams, self.s.backend.run([(t, basis) for t in teams], self.tick, holder_lists)))
         best = self.halved(basis, {t: self.lists[t] for t in teams}, self.b.tries)
         lift, both = {}, {}
         for t, rows in best.items():
@@ -1483,6 +1604,9 @@ class Job:
         before = self.fitting.gear_fights
         self.fitting.fit(teams)
         self.wear.update(self.fitting.fitted)
+        for t in self.wear.keys() & self.fitting.holders.keys():
+            if t not in self.fitting.fitted:       # the default won
+                del self.wear[t]
         self.gear_fights += self.fitting.gear_fights-before
 
     # -- final
@@ -1508,6 +1632,8 @@ class Job:
         vote = judge.generic_vote(first, top)
         versus = judge.bounds(top, second) if second else None
         kept, rule, _ = e.arrange(vote['verdict'] if vote else '동일 편성', versus['verdict'] if versus else None)
+        if kept and not sum(fresh.values(judge.held(first), basis, e.final_draws(n))):
+            kept, rule = False, None
         best = first if kept else top
         tied = position = None
         if rule == 'second':
@@ -1558,10 +1684,11 @@ class Job:
                 return self.final(self.joined(best, join, finalists, basis, cache, orders, origin), basis, cache, wide, orders, origin)
             self.card['audit']['stronger_swap'] = notes
         votes = [fmean(rows[best][12*k:12*k+12]) for k in range(n)]
+        mean = fmean(votes)
         self.card['audit'].update(
             order=order, outside=free, origin=origin.get(role, 'search'), votes=n, gear_fights=judge.gear_fights+self.gear_fights, verdict=vote and vote['verdict'],
-            versus=versus and versus['verdict'], mean=fmean(votes),
-            error_percent=100*sqrt(sum((v-fmean(votes))**2 for v in votes)/(n-1)/n)/fmean(votes),
+            versus=versus and versus['verdict'], mean=mean,
+            error_percent=100*sqrt(sum((v-mean)**2 for v in votes)/(n-1)/n)/mean if n > 1 and mean else None,
             finalists=[dict(party=asdict(t), mean=fmean(rows[t]) if t in rows else None, dropped=t not in rows) for t in finalists],
             fights=dict(asked=dict(self.asked), fought=self.fought), fallback=dict(getattr(self.s.backend, 'fallback', {})))
         ids = [i for i in best.ids if i in e.DIFFICULT]
@@ -1944,7 +2071,7 @@ class Job:
         import profiles
         numbers = item_numbers(e)
         basis, refs = e.Basis(team.crystal, self.req['mode'], self.req['length']), profiles.resolve(self.s.account)
-        given = [assign(e.party(team), e.fight_scenario(basis, end), refs, p) for p in e.bsc.PATTERNS for end in range(len(e.BOUNDS))]
+        given = [assign(e.party(suited(team, basis)), e.fight_scenario(basis, end), refs, p) for p in e.bsc.PATTERNS for end in range(len(e.BOUNDS))]
         if any(set(g) != set(given[0]) for g in given):
             self.card['audit']['gear_varies'] = True        # by boss pattern: the card shows the first
         gear = defaultdict(list)
@@ -1952,13 +2079,21 @@ class Job:
             if name not in numbers:         # the card would show "no weapon" for a fight that had one
                 raise RuntimeError(f'item without a number: {name}')
             gear[str(i)].append(numbers[name])
-        wear = armour(self.form, team, {i for i in team.back if refs[i].crest == 3},
-                      sheet_armour(e.DB.with_name('loadout.csv')))
+        if importlib.util.find_spec('wear') is not None:        # the simulator knows who wears which armour: then its rule is the only one
+            from wear import series as worn
+            wear = {i: k for i, k in worn(e.party(team), refs).items() if k}
+        else:
+            wear = armour(self.form, team, shocking(team, refs), sheet_armour(e.DB.with_name('loadout.csv')))
         for i, series in wear.items():
             gear[str(i)].append(ARMOURS[series])
         return dict(front=list(team.front), back=list(team.back), assist=list(team.assist), wind=team.wind,
                     crystal_back=team.crystal, crystal_front='열풍' if team.wind else None, gear=dict(gear),
                     mantle_order=[i for i in self.mantle.get(team, []) if wear[i] == FOREST], loss_percent=None if loss is None else round(max(0., loss), 2))
+
+    def assumed(self):
+        """What the fights take for granted without a tick, as the simulator was told: affection points of everybody, mantles and armour."""
+        s = self.e.fight_scenario(self.e.Basis(self.req['crystal'], self.req['mode'], self.req['length']), 0)
+        return dict(bond=getattr(s, 'bond', 0), worn=bool(getattr(s, 'armour', False)))
 
     def finish(self, status, **values):
         self.enter('done')
@@ -1968,6 +2103,8 @@ class Job:
         card = dict(self.card, status=status, progress=None, **values)
         if status != 'done':
             card['best'] = None
+        else:
+            card['assumed'] = self.assumed()
         text = json.dumps(card, ensure_ascii=False, allow_nan=False)
         if status != 'error':
             RESULTS[sha([self.req, card['versions'], self.opt['name']])] = text
@@ -1978,6 +2115,8 @@ class Job:
 
 NUMBERS, ARMOURS = {}, {}   # item name -> number; armour series -> number
 FOREST, ELEMENTAL, DARK = 3004, 2004, 3005      # armour series of the back row
+DARK_FRONT, QUILT = 1005, 1003
+ONE_EACH = ELEMENTAL, DARK, DARK_FRONT          # what they do for the others counts once per party
 
 
 def item_numbers(e):
@@ -2021,10 +2160,24 @@ def def_down_fronts(path):
     return dict(out)
 
 
+ROUNDS = 3         # most parties whose neighbours are looked at before the final
+
+
+def shocking(team, refs):
+    """The shock argument of armour(): back members with shock, front members who also spend it in the chain."""
+    from skill_plan import spends
+    return {i for i in (*team.front, *team.back) if refs[i].crest == 3 and (i in team.back or spends(refs[i]) > 0)}
+
+
 def armour(form, team, shock, sheet):
     """{member: armour series}, display only (EQUIPMENT_CRITERIA_KO.md E12, E15). No fight and no score sees it.
-    Assists stay empty: the dress comes from the simulator. Two members are not in the sheet, their role decides."""
+    Assists stay empty: the dress comes from the simulator. Two members are not in the sheet, their role decides.
+    What counts once per party goes to one member (user, 12/24): the dark armour to a front member who spends shock in the chain of the
+    front crystal, the others take the next armour of the sheet. A helper without a cloak of the party takes the forest cloak."""
     out = {i: sheet[i][0] for i in team.front if sheet.get(i, (None,))[0]}
+    dark = [i for i in team.front if out.get(i) == DARK_FRONT]
+    for i in set(dark)-{*[i for i in dark if team.wind and i in shock][:1]}:
+        out[i] = sheet[i][1] or QUILT
     first = {i: sheet.get(i, (None,))[0] or (FOREST if i in form.dealer else ELEMENTAL) for i in team.back}
     out.update(first)
     helpers = [i for i in team.back if first[i] == ELEMENTAL]
@@ -2034,6 +2187,7 @@ def armour(form, team, shock, sheet):
         other = [i for i in helpers if i != keeper and i in team.back[:4] and i in shock]
         if other:
             out[other[0]] = DARK
+        out.update((i, FOREST) for i in helpers if i not in (keeper, *other[:1]))
     else:
         out[max(team.back, key=form.backs.index)] = ELEMENTAL       # the last of the guide order
     return out
@@ -2045,13 +2199,19 @@ _TURN = threading.Lock()    # the engine keeps the current account in module glo
 _session = None
 
 
+def carriers_print():
+    """The rule and the table of the default holders. A bundle without one of them must not start."""
+    return hashlib.sha256((HERE/'carriers.py').read_bytes()+Path(CARRIERS).read_bytes()).hexdigest()[:16]
+
+
 def session(req, *, root, backend, workers, store, native, runner, prepared, rules=RULES):
     global _session
     levels = None if req['breakthrough_mode'] == 'default' else {int(i): n for i, n in req['breakthroughs'].items()}
-    key = str(root), None if levels is None else tuple(sorted(levels.items())), tuple(req['tracked_gear']), backend, workers, str(store), str(native), runner, sha(rules)
-    if _session is None or _session.key != key or _session.store is not None and _session.store.failed or not _session.backend.works():
+    key = str(root), None if levels is None else tuple(sorted(levels.items())), tuple(req['tracked_gear']), backend, workers, str(store), str(native), runner, sha(rules), req['bond']
+    if (_session is None or _session.key != key or _session.store is not None and _session.store.failed
+            or getattr(_session.backend, 'restarted', None) or not _session.backend.works()):
         close()
-        _session = Session(key, root, levels, req['tracked_gear'], backend, workers, store, native, runner, prepared, rules)
+        _session = Session(key, root, levels, req['tracked_gear'], backend, workers, store, native, runner, prepared, rules, req['bond'])
     return _session
 
 
@@ -2064,7 +2224,7 @@ def close():
 
 
 def recommend(request, on_progress=None, *, root=ROOT, ledger=None, backend='python', profile=None, workers=None,
-              store=None, native=None, prepared='out/t4/prepared.pickle', ranker=plain_order, rules=None, runner=None):
+              store=None, native=None, prepared='out/t4/prepared_b11.pickle', ranker=plain_order, rules=None, runner=None):
     """Card of format v1 (RESULT_SCHEMA_KO.md). Relative paths count from this folder.
 
     root      folder with research/detect/engine.py and everything it reads

@@ -4,7 +4,7 @@ from dataclasses import dataclass,replace,field
 from buff_policy import ADDITIVE,HIGHER
 from decimal import Decimal as D
 from functools import lru_cache
-from math import hypot,floor
+from math import ceil,hypot,floor
 import json,re
 
 from profiles import rows,require,Unsupported,freeze
@@ -53,7 +53,11 @@ class Cast:
     snapshot: object = None
     spent: object = None
     dodge: tuple = ()
+    roster: tuple = ()         # members of the chain, late_branch
     place: tuple = ()          # (x,z) of the caster, fc_place.py. () = estimated from the nearest enemy
+    started: tuple | None = None   # cut_first: the enemies that the action could begin on (fc_place.startable), None = not asked
+    stand: tuple = ()          # servants: where the statue of 1300021 stands
+    only: tuple | None = None      # flight: the enemies that the box of the projectile meets in this frame (sweep)
     completion: Completion = field(default_factory=Completion)
 
 
@@ -260,6 +264,29 @@ def boxes():
                    for r in rows('db_boxes')})
 
 
+@lru_cache(None)
+def flying_clips():
+    """(still, moving) by the state machine of the projectile (track_path of the clips below a fire clip).
+    still: fire clips whose projectile has no throw state; only that one reads the speed (ProjectileActionThrow): the timeline starts at once
+    at the target. moving: the clips that lie on a throw timeline, so their box flies with the projectile."""
+    still,moving = set(),set()
+    for r in rows('clip'):
+        if 'throwPrefab' in r['track_path']:
+            if any(f'_fsm:{name}' in r['track_path'] for name in ('ProjectileFollowTargetTimelineFSM','ProjectileEndPosFSM')):
+                still.update(p['owner'] for p in json.loads(r['parent_candidates'] or '[]'))
+            elif '_throwTimeline:' in r['track_path']:
+                moving.add(r['owner'])
+    return frozenset(still),frozenset(moving)
+
+
+@lru_cache(None)
+def execute_count(owner):
+    """executeCountType: 0 = one frame per play, 1 = every frame, 2 = every frame, but each body once. SkillEffectHitTarget 1061 to 1574."""
+    kinds = {r['execute_count_type'] for r in rows('target') if r['owner']==owner}
+    require(len(kinds)==1 and kinds<={'0','2'},owner,'execute count')
+    return int(kinds.pop())
+
+
 def distribute(ids,counts,amount):
     out = dict.fromkeys(ids,0)
     for _ in range(max(0,min(amount,2**31-1))):
@@ -279,6 +306,7 @@ class Dispatch(Follow):
         self.latest_action = {}
         self._timed_by_jc = defaultdict(dict)
         self.busy = defaultdict(int)
+        self.immune = {}                              # member -> end of the invincible motion
         self.normal_due = {}
         self.init_follow()
         self.positions = {i:(j*.5,j%3-1) for j,i in enumerate(self.p.ids)}
@@ -320,6 +348,8 @@ class Dispatch(Follow):
     def begin_actions(self):
         # ActionNormal and SpecialSkill create their interval timer with the unit, so it runs from scene entry.
         left = lambda v: max(D(0),v+self.timer_origin)
+        if self.pattern and 'far_adds' in self.s.aim_rules:
+            self.at(self.now,.55,self.mark_edge)
         for i,a in self.plans.items():
             self.cursor[i].choose()
             if a.interval:
@@ -343,7 +373,7 @@ class Dispatch(Follow):
         if i in self.p.assist:
             return ()
         if self.pattern:
-            return self.ranked(self.candidates(),'HighestHate',i,None,None)[:1]
+            return self.ranked(self.reachable(self.candidates(),i,48 if self.cursor[i].peek()=='S' else 0),'HighestHate',i,None,None)[:1]
         return self.live[:1]
 
     def schedule_field(self,i,t):
@@ -366,6 +396,13 @@ class Dispatch(Follow):
         attempt = self.ordinal('attempt',i,assist)
         path = 'assist_special' if assist else 'normal'
         targets = self.cast_targets(i)
+        if targets and self.pattern and 'hate_first' in self.s.aim_rules and targets[0] not in self.m and self.present(i):
+            kind = 48 if c.peek()=='S' else 0
+            targets = self.most_hated(i,kind)
+            seconds = targets and self.leader_away(i,kind,targets[0])
+            if seconds:
+                self.at(self.now+D(str(round(seconds,3))),3,self.start_normal,i,assist)
+                return
         if not assist:
             self.heal_waiters.discard(i)
             if targets and i in self.healers and self.present(i):
@@ -404,12 +441,23 @@ class Dispatch(Follow):
         if critical:
             self.notify_db('Critical',i,token)
             c.notify(2)
-        cast = Cast(i,attempt,is_s,critical,targets=self.stamp(targets),epoch=self.epochs[i])
+        cast = Cast(i,attempt,is_s,critical,targets=self.stamp(targets),epoch=self.epochs[i],started=self.startable(i,48 if is_s else 0,targets))
         for op in self.sequences[context]:
             self.at(self.now+op.offset,4,self.dispatch_clip,cast,op)
         end = self.now+(a.special_duration if is_s else a.duration)
+        if self.pattern and not assist:
+            self.doing[i] = 48 if is_s else 0,end        # the actions of an assist never become the current one
+        self.cast_guard(i,'special' if is_s else 'normal',end)
         self.busy[i] = end+a.wait
         self.at(end,5,self.finish_normal,cast,assist)
+
+    # ---- Scenario.cast_safe
+    def cast_guard(self,i,part,until):
+        if part in self.s.cast_safe:
+            self.immune[i] = max(self.immune.get(i,0),until)
+
+    def safe(self,i,part='skill'):
+        return part in self.s.cast_safe and self.immune.get(i,0)>self.now
 
     def finish_normal(self,cast,assist):
         self.finish_critical(cast)
@@ -447,6 +495,8 @@ class Dispatch(Follow):
                 value = self.time_charges[efficiency] = base*max(0,1000+efficiency)/1000
         else:
             value = D(base)*max(0,1000+efficiency)/1000
+        if self.channels.bond:
+            value = value*(1000+self.channels.bond[j][2])/1000
         self.m[j].gauge += value
         self.audit('charge',source,event,j,value)
         self.emit_db('charge',j,source=source,base=base,value=value)
@@ -474,15 +524,29 @@ class Dispatch(Follow):
             return ()
         if mode==2:
             ids = self.retain(x.hits)
+            if self.pattern and side!=3:                  # a new search among the ones that were hit
+                ids = self.struck_by(ids,x.actor,op.owner)
         elif side==3:
             return (x.actor,)
         elif side==1:
-            ids = self.candidates() if self.pattern else self.live
+            # DisasterTargetRestriction is asked only where an action looks for its target, not by a hit check.
+            if self.pattern and op.kind=='cast':
+                # A search of its own looks through the list of the whole battle: no 10 m, new minions as at a hit.
+                ids = self.reachable(self.hittable(self.live) if 'search_all' in self.s.aim_rules else self.candidates(),x.actor,x.mode,True)
+            else:
+                ids = self.struck_by(self.in_reach_of_hits(),x.actor) if self.pattern else self.live
+                if x.only is not None:
+                    return tuple(j for j in self.retain(x.only) if j in ids)
         else:
             ids = self.p.ids
+            if self.pattern:                              # a new search among our own: the fliers only with _isAerialHit
+                ids = self.reachable(ids,x.actor,x.mode,True) if op.kind=='cast' else self.struck_by(ids,x.actor,op.owner)
         if not ids:
             return ()
-        if ids[0] in self.m:
+        # SkillEffectHitTarget.GetHittableCharaList: search, order and count first, and only who is left is tested with the box.
+        cut = 'cut_first' in self.s.aim_rules and self.pattern and op.kind=='검사'
+        ours = ids[0] in self.m
+        if ours:
             c = self.channels
             def allow(j):
                 p = c.profiles[j]
@@ -491,6 +555,8 @@ class Dispatch(Follow):
                         and row in (0,p.row,4 if p.row!=3 else 3) and element&(1<<p.element)
                         and weapon&(1<<(p.weapon//10-100)))
             ids = tuple(j for j in ids if allow(j))
+            if op.kind=='검사' and side==2 and self.pattern and 'ally_box' in self.s.aim_rules and not cut:
+                ids = self.allies_inside(x,boxes().get(op.owner),ids)
             if order=='HighestAttack':
                 ids = sorted(ids,key=lambda j:-self.attack_stat(j))
             elif order in ('LowestHpRatio','LowestHp'):
@@ -506,25 +572,87 @@ class Dispatch(Follow):
                     point = self.point(ids[0])
                     origin = x.point or (point if hit[8] else (point[0]-max(.5,hit[5]),0.))
                     ids = tuple(j for j in ids if intersects(hit,origin,self.point(j),(1,1)))
-            if self.pattern and op.kind=='검사':
-                rule = self.space_skills.get((x.actor,x.mode or (48 if x.special else 0)),{})
-                hit = rule.get('hit')
-                if hit and len(hit)>=9 and ids:
-                    if x.point:
-                        origin = x.point
-                    elif x.place:
-                        origin = self.box_origin(x)
-                    else:
-                        face = min(self.face(j)[0] for j in ids)
-                        reach = rule.get('reach',(0,1))[1] or 1
-                        gap = .8*min(reach*(2 if x.actor in self.p.back else 1),max(.5,hit[5]+hit[6]*.5))
-                        origin = face-gap,self.lanes.get(x.actor,0)
-                    ids = tuple(j for j in ids if intersects(hit,origin,self.point(j),self.bodies[j]))
-            if self.pattern and order!='Random':
+            if cut and self.asks_hate(x,op):
+                # A swing begins only when the most hated one is within reach (ReadyActionCheckBase.CheckHetaCharacter). We let it begin
+                # anyway, so who was out of reach then does not take the place of the ones that were not. A shot keeps what it flies at.
+                able = self.retain(x.started)+(self.retain(x.targets)[:1] if x.point else ())
+                ids = tuple(j for j in ids if j in able) or ids
+            if self.pattern and op.kind=='검사' and not cut:
+                ids = self.enemies_inside(x,op,ids)
+            if self.pattern and order!='Random':   # MostFar, MostNear: the x of the field, also in a projectile (MostBackSideComparer)
                 ids = self.ranked(ids,order,x.actor,None,None)
         if order=='Random':
             ids = sorted(ids,key=lambda j:self.streams.priority(x.actor,op.key,event,self.logical(j)))
-        return tuple(ids[:count or None])
+        ids = tuple(ids[:count or None])
+        if cut and ids:
+            if not ours:
+                ids = self.enemies_inside(x,op,ids,True)
+            elif side==2 and 'ally_box' in self.s.aim_rules:
+                ids = self.allies_inside(x,boxes().get(op.owner),ids)
+        if op.kind=='cast' and side==1 and self.pattern and 'search_all' in self.s.aim_rules:
+            ids = self.may_start(x.actor,x.mode,ids,order)
+        return ids
+
+    def may_start(self,i,kind,ids,order):
+        """ReadyActionCheckBase.CheckTargetSkillParameter after its search: CanSkillTarget drops new minions, IsInsideAttackArea who is out of
+        reach (0.8 of the range for a skill, all of it for a chain: cast_place). The most hated one is not measured: the member walks to it anyway."""
+        ids = tuple(j for j in ids if not j or not self.is_fresh(j)) if 'newborn' in self.s.aim_rules else ids
+        own,window = self.own_place(i),self.window(i,kind) if kind==20 and order!='HighestHate' else None
+        if own is None or window is None:
+            return ids
+        return self.within(ids,own,window)
+
+    def asks_hate(self,x,op):
+        """A hit check that takes the most hated of all, in an action that began on the most hated one."""
+        mode,side,count = op.target[:3]
+        return x.started is not None and mode==0 and side==1 and count and op.target[10]=='HighestHate'
+
+    def aimed_at(self,x,op,ids,cut):
+        """The target of the action; if the action could not have begun on it, the one that the hit check has left."""
+        aim = self.retain(x.targets)[:1]
+        return ids[:1] if cut and aim and self.asks_hate(x,op) and aim[0] not in self.retain(x.started) else aim
+
+    def enemies_inside(self,x,op,ids,cut=False):
+        """Those of ids whose body meets the box of the clip. cut: ids are the ones that the search has left."""
+        rule = self.space_skills.get((x.actor,x.mode or (48 if x.special else 0)),{})
+        first = hit = rule.get('hit')
+        centre = x.point
+        if 'clip_box' in self.s.aim_rules and op.owner in boxes():
+            hit = boxes()[op.owner]
+            if first is None or len(first)<9:
+                first = hit
+            aim = self.aimed_at(x,op,ids,cut) if hit[8] and not centre else ()
+            if aim and aim[0] not in self.m:
+                centre = self.point(aim[0])       # HitCheck.collisionTarget 1: at the target of the skill
+        if hit and len(hit)>=9 and ids:
+            if centre:
+                origin = centre
+            elif x.place:
+                origin = self.box_origin(x)
+            else:
+                # Its place is not known: it stands so that it reaches the enemy that the action is aimed at.
+                lead = ([j for j in self.aimed_at(x,op,ids,cut) if j not in self.m] or ids[:1]) if cut else ids
+                face = min(self.face(j)[0] for j in lead)
+                reach = rule.get('reach',(0,1))[1] or 1
+                gap = .8*min(reach*(2 if x.actor in self.p.back else 1),max(.5,first[5]+first[6]*.5))
+                origin = face-gap,self.lanes.get(x.actor,0)
+            ids = tuple(j for j in ids if intersects(hit,origin,self.point(j),self.bodies[j]))
+        return ids
+
+    def allies_inside(self,x,hit,ids):
+        """Those of ids whose body (1 x 1 m, as in incoming.py) meets the box. Centre: the ally or enemy it lands on or aims at,
+        else the caster. A caster without a place (an assist) reaches everybody as before: its place is not known."""
+        if not hit or hit[4]==2:
+            return ids
+        place = getattr(self,'standing_at',self.own_place)
+        if hit[8] or x.point:
+            j = x.targets[0][0] if x.targets else None
+            origin = place(j) if j in self.m else x.point or None
+        else:
+            origin = x.place and self.box_origin(x) or place(x.actor)
+        if not origin:
+            return ids
+        return tuple(j for j in ids if (spot:=place(j)) is None or intersects(hit,origin,spot,(1,1)))
 
     def dispatch_clip(self,x,op):
         i = x.actor
@@ -601,6 +729,8 @@ class Dispatch(Follow):
                 state,base,duration = op.value
                 result = self.enemies[j].status(state,base,duration,self.now,self.channels.values[i],i,op.key,event)
                 self.emit_db('status',i,target=target,owner=op.owner,result=result)
+                if state==1 and result=='applied':
+                    self.scorch(j,i,(op.owner,event))
             elif k=='충전(게이지)' and j in self.gauge:
                 self.charge(j,self.gauge[j]*op.value[0]//1000,op.owner,event)
             elif x.mode:
@@ -624,18 +754,58 @@ class Dispatch(Follow):
         dest = ('offset',missing) if j is None else self.logical(j)
         # SkillEffectFire.Execute: one projectile per iteration and a separate hit list.
         end_x = point[0]
+        if x.mode and 'late_branch' in self.s.aim_rules:
+            x = self.decide_late(x,op)
         for shot in range(count):
             end_x += (shot-(count-1)/2)*spacing
             impact = (end_x,point[1])
             travel = amount if mode=='Time' else D(str(hypot(end_x-start[0],point[1]-start[1])))/amount
+            swept = ()
+            if 'flight' in self.s.aim_rules:
+                still,moving = flying_clips()
+                if op.owner in still:
+                    travel = D(0)
+                elif self.pattern and mode=='Speed':
+                    swept,meets = self.sweep(x,[c for c in op.children if c.owner in moving],None if j is None else impact,missing,float(amount))
             token = dest if count==1 else (dest,shot)
             flight = replace(x,targets=stamp,hits=stamp,parent=(*x.parent,op.owner,token),point=impact)
             landing = self.now+delay+travel
             self.audit('fire',op.key,event,token,landing)
             self.emit_db('fire',i,owner=op.owner,target=dest,landing=landing,shot=shot)
+            for k,place,ids in meets if swept else ():
+                part = replace(flight,parent=(*x.parent,op.owner,(token,k)),point=place,only=self.stamp(ids))
+                for child in swept:
+                    x.completion.pending += 1
+                    self.queue_clip(delay+D(k)/60,self.receive_projectile,part,child)
             for child in op.children:
+                if child in swept:
+                    continue
                 x.completion.pending += 1
                 self.queue_clip(delay+travel+child.offset,self.receive_projectile,flight,child)
+
+    def sweep(self,x,clips,dest,missing,speed):
+        """The clips of a throw timeline whose check takes everybody, and [(frame, place, enemies)]: whom the box meets first in which frame on
+        the way from the member to dest (None: missing metres ahead). The count type of the damage says whether the first contact is the only
+        one (0) or each body is struck once (2). Enemies stand still meanwhile (at most 0.3 s). Nothing for a shot at one target."""
+        check = next((c for c in clips if c.kind=='검사'),None)
+        damage = next((c for c in clips if c.kind.startswith('피해')),None)
+        start = x.place or self.own_place(x.actor)
+        if not check or not damage or check.target[:3]!=(0,1,0) or not start:
+            return (),()
+        dest = dest or (start[0]+missing[0],start[1]+missing[1])
+        ids = self.struck_by(self.in_reach_of_hits(),x.actor,check.owner)
+        length = hypot(dest[0]-start[0],dest[1]-start[1])
+        seen,meets = set(),[]
+        for k in range(ceil(float(check.offset)*60-1e-6),ceil(length/speed*60-1e-6)+1):
+            part = min(1.,k*speed/60/length) if length else 1.
+            place = start[0]+(dest[0]-start[0])*part,start[1]+(dest[1]-start[1])*part
+            new = tuple(n for n in ids if n not in seen and intersects(boxes()[check.owner],place,self.point(n),self.bodies[n]))
+            if new:
+                meets.append((k,place,new))
+                seen.update(new)
+                if not execute_count(damage.owner):
+                    break
+        return tuple(clips),meets
 
     def receive_projectile(self,x,op):
         # A world-space hit check searches at the saved impact point. For
@@ -691,9 +861,9 @@ class Dispatch(Follow):
         st = self.foe_state(e)
         crit = self.channels.stats(i)['crit_damage']/1000 if x.critical else 1
         roll = .95+.1*self.streams.priority(i,op.key,event,e.key,'damage') if self.s.damage_roll else 1
-        weak = bool(self.s.weak and self.s.weak[j])
+        weak,resist = self.matchup(i,j)
         value = combat.damage(self.attack_stat(i),st.raw_defense,rate,crit,content=roll,
-                              weak=weak,weak_bonus=(b[202]-b[203])/1000 if weak else 0,
+                              weak=weak,weak_bonus=(b[202]-b[203])/1000 if weak else 0,resist=resist,
                               bucket=max(0,1+bonus/1000+float(st.void)-(0 if j else self.reduction)))
         self.audit('hit',op.key,event,e.key,value)
         self.emit_db('hit',i,owner=op.owner,target=e.key,rate=rate,value=value)
@@ -740,7 +910,10 @@ class Dispatch(Follow):
         else:
             b = c.values[i]
             p = c.profiles[i]
-            power = max(1,(c.party[i]['atk']+b[12]-b[13])*(1000+b[110]-b[111])//1000)
+            up = b[110]-b[111]
+            if self.s.heal_atk:                       # BuffTypeStrategies.MatchesQueryAdditional: 10 and 14 count as 110 too, 11 as 111
+                up += b[10]+b[14]-b[11]+c.crest(i,IMPACT)
+            power = max(1,(c.party[i]['atk']+b[12]-b[13])*(1000+up)//1000)
             crit = c.stats(i)['crit_damage']/1000 if x.critical else 1
             elemental = 1.1 if p.element and p.element==c.profiles[j].element else 1
             u = self.streams.priority(i,op.key,event,j,'heal')
@@ -755,11 +928,15 @@ class Dispatch(Follow):
 
     def apply_buff(self,x,op,event,j,effect=None):
         code,v,duration,limit = op.value
+        if code==602 and 'taunt' not in self.s.foe_rules:
+            return
         if j not in self.m:
             from status_effects import STRATEGY
             if code not in STRATEGY or not duration:
                 self.issues.append((x.actor,op.owner,'미확인',f'enemy strategy {code}'))
                 return
+            if code==1064 and 'loss' in self.s.foe_rules:
+                v += self.channels.values[x.actor][1065]
             result = self.enemies[j].debuff(code,v,duration,self.now,x.actor,op.key,event)
             self.emit_db('debuff',x.actor,target=self.logical(j),owner=op.owner,result=result)
         elif code in STACKS:

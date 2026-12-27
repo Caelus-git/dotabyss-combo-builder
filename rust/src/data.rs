@@ -10,7 +10,7 @@ pub const BASE: &[i64] = &[
     42, 43, 51, 52, 53, 54, 55, 56, 70, 71, 80, 81, 90, 91, 110, 111, 120, 121, 130, 131, 140, 141, 160, 170, 190, 200,
     201, 202, 203, 501, 608, 701, 1001, 1002, 1003, 1004, 1011, 1012, 1013, 1014, 1021, 1022, 1023, 1024, 1031, 1032, 1033,
     1034, 1041, 1042, 1043, 1044, 1051, 1052, 1053, 1054, 1061, 1062, 1063, 1064, 3020, 3022, 3024, 3026, 3028, 3030,
-    3101, 20000001, 57, 58, 4001,
+    3101, 20000001, 57, 58, 4001, 112, 113, 603, 64, 602, 1065,
 ];
 pub const fn ix(c: i64) -> usize {
     let mut i = 0;
@@ -72,6 +72,8 @@ pub struct Flags {
 pub struct Names {
     pub codes: Vec<i64>,
     index: HashMap<Vec<i64>, usize>,
+    /// The whole code of every index, longer than one number for the filtered damage bonuses.
+    pub keys: Vec<Vec<i64>>,
     pub flags: Vec<Flags>,
     owners: HashMap<String, u32>,
 }
@@ -83,6 +85,7 @@ impl Names {
         let i = self.codes.len();
         let plain = k.len() == 1;
         self.index.insert(k.to_vec(), i);
+        self.keys.push(k.to_vec());
         self.codes.push(if plain { k[0] } else { -1 });
         self.flags.push(Flags {
             higher: pol.higher.contains(&k[0]),
@@ -126,11 +129,12 @@ pub enum Aim {
     HpHigh,
     GospelMin,
     Ice,
-    /// Lays a state on members, which needs db_boss_buffs.
-    State,
+    /// Only with db_boss_buffs: every later action costs HP, the gospel is called in.
+    Blizzard,
+    Martyr,
     /// Heals the adds in a box around the boss.
     Heal,
-    /// A clip that only changes the boss's own ATK and DEF. The export refuses boss buffs.
+    /// A clip that only changes the boss's own ATK and DEF.
     Own,
     /// sp46 runs this counter.
     Counted,
@@ -151,6 +155,13 @@ pub struct Blow {
     pub faith: Option<i64>,
     /// One more target per ten stacks of resonance.
     pub res: bool,
+    /// Per mille added per hunger stack. Then what a hit leaves on a member: hunger, gospel, burn (chance, seconds).
+    pub hungry: i64,
+    pub hunger: i64,
+    pub gospel: i64,
+    pub burn: Option<(i64, i64)>,
+    /// Stacks the boss feeds on, hit or not.
+    pub satiety: i64,
 }
 pub struct Act {
     pub name: String,
@@ -158,6 +169,23 @@ pub struct Act {
     pub length: Dec,
     pub normal: bool,
     pub hits: Vec<Blow>,
+    /// The action table knows it. Others only stand in the lists of the boss tab.
+    pub known: bool,
+    pub part: Option<Part>,
+}
+/// boss_tab.act: what a named action starts besides its hits.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Part {
+    Barrier,
+    Heart,
+    Dread,
+    Sinner,
+    Fanatic,
+    Appeal,
+    Stardust,
+    Cure,
+    Grace,
+    Flock,
 }
 #[derive(Clone, Copy)]
 pub enum Step {
@@ -192,6 +220,11 @@ pub struct Raider {
     pub crit_damage: i64,
     pub who: Reach,
     pub hits: Vec<(Dec, i64)>,
+    /// Its own action is a heal: it waits for somebody hurt.
+    pub heals: bool,
+    pub attack: i64,
+    /// add_heal: seconds to its heal and length of the motion.
+    pub mend: Option<(Dec, Dec)>,
 }
 
 pub struct Pattern {
@@ -212,6 +245,11 @@ pub struct Foe {
     pub body: Body,
     pub speed: f64,
     pub attack: f64,
+    pub flies: bool,
+    /// far_adds: a healer does not come nearer than the edge of the battle area.
+    pub stays: bool,
+    /// aerial: its normal attack reaches flying members.
+    pub strikes: bool,
 }
 
 pub struct Ctx {
@@ -230,6 +268,10 @@ pub struct Ctx {
     pub last_wait: Dec,
     /// Normal attacks of the summoned enemies.
     pub raiders: HashMap<i64, Raider>,
+    /// Per mille of max HP: burn per second, hunger per second and stack, blizzard per action.
+    pub loss: [i64; 3],
+    /// Appeal001A by faith: per mille on ATK and DEF, seconds.
+    pub blessing: Vec<(i64, i64)>,
 }
 
 fn pair(v: &Val) -> Res<(f64, f64)> {
@@ -245,6 +287,9 @@ fn six(v: &Val) -> Res<[i64; 6]> {
     ints(v)?.try_into().map_err(|_| "resistance".to_string())
 }
 
+fn two(v: &Val) -> Res<(i64, i64)> {
+    Ok((v.at(0)?.i()?, v.at(1)?.i()?))
+}
 fn blow(x: &Val) -> Res<Blow> {
     Ok(Blow {
         t: x.at(0)?.d()?,
@@ -258,7 +303,8 @@ fn blow(x: &Val) -> Res<Blow> {
             "hp_high" => Aim::HpHigh,
             "gospel_min" => Aim::GospelMin,
             "ice" => Aim::Ice,
-            "state" => Aim::State,
+            "blizzard" => Aim::Blizzard,
+            "martyr" => Aim::Martyr,
             "heal" => Aim::Heal,
             "integration" => Aim::Own,
             "resonance" | "pulsation" => Aim::Counted,
@@ -274,6 +320,11 @@ fn blow(x: &Val) -> Res<Blow> {
         res: x.at(9)?.b()?,
         heal: x.at(10)?.i()?,
         width: x.at(11)?.f()?,
+        hungry: x.at(12)?.i()?,
+        hunger: x.at(13)?.i()?,
+        gospel: x.at(14)?.i()?,
+        burn: x.at(15)?.opt(two)?,
+        satiety: x.at(16)?.i()?,
     })
 }
 fn raid(x: &Val, name: &str) -> Res<Raid> {
@@ -285,6 +336,20 @@ fn raid(x: &Val, name: &str) -> Res<Raid> {
             length: a.at(1)?.d()?,
             normal: name == "Attack001",
             hits: a.at(2)?.map(blow)?,
+            known: a.at(3)?.b()?,
+            part: match name {
+                "Pulsation" => Some(Part::Barrier),
+                "BurnHeart" => Some(Part::Heart),
+                "Skill001B" => Some(Part::Dread),
+                "Skill003A" => Some(Part::Sinner),
+                "Skill003B" => Some(Part::Fanatic),
+                "Appeal" => Some(Part::Appeal),
+                "Stardust" => Some(Part::Stardust),
+                "FlameCure" => Some(Part::Cure),
+                "Skill003C" => Some(Part::Grace),
+                "Appeal001" => Some(Part::Flock),
+                _ => None,
+            },
         })
     })?;
     let find = |s: &str| acts.iter().position(|a| a.name == s).ok_or(format!("enemy action {s}"));
@@ -310,6 +375,675 @@ fn raid(x: &Val, name: &str) -> Res<Raid> {
     })
 }
 
+fn pattern(x: &Val, raid: Option<Raid>) -> Res<Pattern> {
+    Ok(Pattern {
+        raid,
+        name: x.at(0)?.s()?.into(),
+        instance: x.at(1)?.i()?,
+        commands: x.at(2)?.map(|c| Ok((c.at(0)?.i()?, ints(c.at(1)?)?)))?,
+        moves: x.at(3)?.map(|m| {
+            Ok(Move {
+                speed: m.at(0)?.f()?,
+                first: m.at(1)?.map(pair)?,
+                start: m.at(2)?.f()?,
+                period: m.at(3)?.f()?,
+                repeat: m.at(4)?.map(pair)?,
+            })
+        })?,
+        ep: six(x.at(4)?)?,
+        ep_add: six(x.at(5)?)?,
+    })
+}
+fn foe(x: &Val) -> Res<(i64, Foe)> {
+    let attack = if x.at(2)?.none() { [1.0, 1.5, 1.8, 0.0, 1.5] } else { arr(x.at(2)?)? };
+    let body = Body { b: arr(x.at(1)?)?, attack };
+    Ok((x.at(0)?.i()?, Foe { body, speed: x.at(3)?.f()? / 1000.0, attack: x.at(4)?.f()?, flies: x.at(5)?.b()?, stays: x.at(6)?.b()?, strikes: x.at(7)?.b()? }))
+}
+fn raider(x: &Val) -> Res<(i64, Raider)> {
+    let r = Raider {
+        length: x.at(1)?.d()?,
+        interval: x.at(2)?.d()?,
+        combo: x.at(7)?.i()?,
+        crit: x.at(3)?.i()?,
+        crit_damage: x.at(4)?.i()?,
+        who: match x.at(5)?.s()? {
+            "near" => Reach::Near,
+            "far" => Reach::Far,
+            "random" => Reach::Random,
+            w => return Err(format!("unsupported: enemy target rule {w}")),
+        },
+        hits: x.at(6)?.map(|h| Ok((h.at(0)?.d()?, h.at(1)?.i()?)))?,
+        heals: x.at(8)?.b()?,
+        attack: x.at(9)?.i()?,
+        mend: x.at(10)?.opt(|m| Ok((m.at(0)?.d()?, m.at(1)?.d()?)))?,
+    };
+    Ok((x.at(0)?.i()?, r))
+}
+
+/// boss_tab.element_factor by element of the attacker: weak, resistance 0..1. Index 0 is element 1.
+pub type Element = [(bool, f64); 6];
+#[derive(Clone, Copy)]
+pub struct AddNums {
+    pub hp: i64,
+    pub attack: i64,
+    pub defense: i64,
+    pub crit: i64,
+    pub crit_damage: i64,
+    pub combo: i64,
+}
+/// Minions of one summon skill grow with the boss: command, by resonance / 10 instead of faith, levels.
+#[derive(Clone, Copy)]
+pub struct Growth {
+    pub cmd: i64,
+    pub resonance: bool,
+    pub levels: usize,
+}
+/// tab_walk.py: minions go to the member they hate most, some members run to their target during a skill.
+pub struct Walk {
+    pub every: Dec,
+    /// Half a member, threat lost per second.
+    pub edge: f64,
+    pub fall: f64,
+    /// Threat of one hit: normal, special, action skill, force chain.
+    pub gain: [f64; 4],
+    pub moves: Vec<Option<Dash>>,
+}
+#[derive(Clone, Copy)]
+pub struct Dash {
+    pub wait: Dec,
+    pub near: f64,
+    pub side: f64,
+    /// 0 = warp
+    pub speed: f64,
+    pub stay: f64,
+}
+pub struct AddRow {
+    /// Its own numbers, then those of every level of the boss's summon skill (Growth).
+    pub nums: Vec<AddNums>,
+    pub ep: [i64; 6],
+    pub traits: i64,
+    pub element: Element,
+    /// Mana for a kill, in thousandths. 0 without Scenario.kill_mana.
+    pub drop: i64,
+}
+#[derive(Clone, Copy)]
+pub enum Row {
+    /// Action, length.
+    Skill(usize, Dec),
+    /// Without adds one motion, action and length, replaces the next steps.
+    Unless(usize, Dec, usize),
+    /// A motion without an effect of its own, also the time on the ground after the break.
+    Pose(Dec),
+    Wait(Dec),
+    /// Seconds, the same as float, speed.
+    Walk(Dec, f64, f64),
+    Charge(Dec),
+    Strike,
+    Summon(i64, u8, Option<i64>, bool, Option<Dec>),
+    Hush(Dec),
+    Resume,
+    Nightmare(i64),
+    Hibernate(Dec),
+    Faith,
+    Appeal(bool),
+    Predation(Dec),
+    Burn(Dec),
+    Resonate(i64, Dec),
+    Pulse(Dec),
+    Meteor(bool),
+    Absorb(Dec),
+    /// Index into Tab::picks.
+    Pick(usize),
+}
+/// The numbers of one stage: line 1, line 2, line 3, assault.
+pub struct Level {
+    pub attack: i64,
+    pub defense: i64,
+    pub every: f64,
+    pub every_text: Dec,
+}
+pub struct Barrier {
+    pub hp: i64,
+    pub seconds: Dec,
+    pub down: Dec,
+    pub length: Dec,
+    pub resonance: i64,
+    pub max_hp: i64,
+}
+pub struct Heart {
+    pub count: Dec,
+    pub absorb: Dec,
+    pub delay: Dec,
+    pub base: i64,
+}
+/// Dread, sinner and fanatic of 천사: time, extra targets, value and seconds by faith.
+pub struct Verdict {
+    pub at: Dec,
+    pub charge: i64,
+    pub targets: i64,
+    pub value: Vec<i64>,
+    pub seconds: Vec<Dec>,
+}
+pub struct Statue {
+    pub power: f64,
+    pub ratio: f64,
+    pub every: Dec,
+    pub spread: f64,
+}
+pub struct Trap {
+    pub chance: i64,
+    pub seconds: Dec,
+    pub repair: Dec,
+    pub ready: Dec,
+}
+/// boss_tab.json for one boss, without the parts that the scenario leaves out.
+/// Scenario.tab_hand
+#[derive(Clone, Copy)]
+pub enum Hand {
+    /// Press as in the main cards.
+    Card,
+    /// Manual play that saves: per mille of line 2 from which the hand waits, and the mana at which it presses all the same.
+    Save(i64, i64),
+    /// AUTO, but at the barrier and from the assault on only the player presses.
+    Auto,
+}
+/// Scenario.foe_rules, foes.py.
+pub struct FoeRules {
+    pub stone: bool,
+    pub weaken: bool,
+    pub frozen: bool,
+    pub loss: bool,
+    pub star: bool,
+    pub hp_link: bool,
+    pub statue: bool,
+    pub taunt: bool,
+}
+/// Rules that work in the main patterns and in the boss tab.
+pub struct Rules {
+    /// Scenario.cast_safe: hits, running damage, ailments and debuffs do nothing during the own skill or chain motion.
+    pub safe: [bool; 3],
+    /// Scenario.hit_rules: one crit roll per attack, equal HP ratios in the order of the formation.
+    pub one_crit: bool,
+    pub by_seat: bool,
+    /// Metres sideways per lane of the formation.
+    pub side: f64,
+    /// Scenario.heal_atk: attack buffs of the healer raise the heal.
+    pub heal_atk: bool,
+    /// Scenario.crest_stats: per mille on ATK and crit of every held crest.
+    pub crest: i64,
+    /// Scenario.burn_hurt: what one second of burning costs the body, by kind of the boss. None = off.
+    pub burn: Option<Vec<i64>>,
+    pub foes: FoeRules,
+    /// Scenario.bond by member: crit chance, charge, per mille. Empty without points. The HP is in Card::party.
+    pub bond: Vec<(i64, i64)>,
+    pub main: Option<Main>,
+    pub aim: AimRules,
+}
+/// Scenario.aim_rules: which boxes, places and moments the hits of the members and the shots of the minions use.
+pub struct AimRules {
+    /// clip_box: a check on enemies has the box and centre of its own clip.
+    pub clip_box: bool,
+    /// ally_box: a check on allies reaches only those inside its box.
+    pub ally_box: bool,
+    /// far_adds: spatial.FAR, the free part of the range at either end, spatial.RIGHT_EDGE.
+    pub far: Option<Far>,
+    /// Right edge of the battle area, metres behind the pivot of the boss. A healing minion asks for it without far_adds, too.
+    pub edge: f64,
+    /// late_branch: a branch inside a projectile is decided when the projectile is made.
+    pub late_branch: bool,
+    /// near_once: a minion that was near the boss once stays a target, and checks have no such limit.
+    pub near_once: bool,
+    pub near_speed: f64,
+    /// member_hate: threat of one hit of a minion and of a normal attack of the boss, for the member it strikes.
+    pub hate: Option<(f64, f64)>,
+    /// newborn: no choice and no AUTO count before its first own action. With how far a minion looks that heals.
+    pub newborn: bool,
+    /// last_two: a hit check leaves out the two newest of the new ones.
+    pub last_two: bool,
+    pub heal_reach: f64,
+    /// sniper: buff 603 looks for the enemy far away. flyer: so do these members.
+    pub sniper: bool,
+    pub flyer: Option<Vec<bool>>,
+    pub hate_first: Option<Steps>,
+    /// How often the range of a healing minion counts, the part of it that is free at each end.
+    pub add_heal: Option<(f64, f64)>,
+    /// plant_box: the box of the plant of 1300019 around its own place.
+    pub plant: Option<[f64; 4]>,
+    pub aerial: Option<Air>,
+    /// cut_first: a check orders and cuts what it searches for before it asks its box.
+    pub cut_first: bool,
+    /// search_all: a skill or chain with a search of its own looks through all living enemies.
+    pub search_all: bool,
+    /// flight: a projectile without a throw state is at its target at once, some boxes strike on their way.
+    pub flight: bool,
+    /// fly_hate: minions that fly go for who is far away, and more so for these members.
+    pub fly_hate: Option<Vec<bool>>,
+    /// servants: cannon and plant outlive their caster, the plant has no crit, the statue that of the bond, too, and strikes from its place.
+    pub servants: bool,
+}
+/// aerial: a harpy in the air is reached by some actions only, and flying members by some minions only.
+pub struct Air {
+    /// _isAerialHit by member: normal, enhanced, skill, chain. That of the action, and that of a search of its own.
+    pub act: Vec<[bool; 4]>,
+    pub search: Vec<[bool; 4]>,
+    pub flies: Vec<bool>,
+    /// Seconds: the flight, the way down, the rest, from 2.5 m to the height where all reach it, from the birth to that height.
+    pub fly: f64,
+    pub sink: f64,
+    pub ground: f64,
+    pub high: f64,
+    pub rise_low: f64,
+    /// The four parts of a round.
+    pub parts: [Dec; 4],
+}
+/// far_adds: minions that shoot reach `double` as far and keep the part `free` of it. The right edge of the battle area is
+/// looked at `every` so many seconds. Who is outside walks in first, `into` metres per second.
+#[derive(Clone, Copy)]
+pub struct Far {
+    pub double: f64,
+    pub free: f64,
+    pub into: f64,
+    pub every: Dec,
+    /// Seconds a harpy rises after its birth.
+    pub rise: f64,
+}
+/// hate_first: an action begins only when the enemy with the highest threat is in its range.
+pub struct Steps {
+    /// Metres per second, seconds per step, metres behind the usual place, mean seconds between two walks, metres past the foremost enemy.
+    pub speed: f64,
+    pub step: f64,
+    pub left: f64,
+    pub pause: f64,
+    pub line: f64,
+    /// hate_walk: it walks there. Otherwise only `far` ones (they fly) and marksmen wait.
+    pub walk: bool,
+    pub far: Vec<bool>,
+    /// fc_place.START_RATIO and RIGHT_EDGE.
+    pub start: f64,
+    pub edge: f64,
+    /// By member: the range of a normal attack, an enhanced one and the skill, and whether that action cannot choose a flying enemy.
+    pub member: Vec<[(Option<Range>, bool); 3]>,
+}
+/// main_rules.py: the new rules of the main patterns. Not in the boss tab.
+pub struct Main {
+    /// By pattern: minions on the field at the start, with their places.
+    pub group: HashMap<String, Vec<(i64, (f64, f64))>>,
+    pub late: Late,
+    /// Mana for a kill by enemy, in thousandths. None without Scenario.kill_mana.
+    pub drop: Option<HashMap<i64, i64>>,
+    /// BurnHeart of 연옥 and when the burning members are counted, seconds after the begin of line 1.
+    pub heart: Option<(Heart, Vec<Dec>)>,
+    pub add_seat: bool,
+    pub walk: Option<Walk>,
+}
+fn late(v: &Val) -> Res<Late> {
+    Ok(match v.s()? {
+        "" => Late::Off,
+        "minions" => Late::Minions,
+        "carry" => Late::Carry,
+        "full" => Late::Full,
+        x => return Err(format!("unsupported: late_death {x}")),
+    })
+}
+fn walk(x: &Val) -> Res<Walk> {
+    let n = |k: usize| x.at(k)?.f();
+    Ok(Walk {
+        every: x.at(0)?.d()?,
+        edge: n(1)?,
+        fall: n(2)?,
+        gain: [n(3)?, n(4)?, n(5)?, n(6)?],
+        moves: x.at(7)?.map(|m| {
+            m.opt(|m| {
+                let n = |k: usize| m.at(k)?.f();
+                Ok(Dash { wait: m.at(0)?.d()?, near: n(1)?, side: n(2)?, speed: n(3)?, stay: n(4)? })
+            })
+        })?,
+    })
+}
+fn heart(x: &Val) -> Res<Heart> {
+    Ok(Heart { count: x.at(0)?.d()?, absorb: x.at(1)?.d()?, delay: x.at(2)?.d()?, base: x.at(3)?.i()? })
+}
+fn places(v: &Val) -> Res<Vec<(i64, (f64, f64))>> {
+    v.map(|x| Ok((x.at(0)?.i()?, (x.at(1)?.f()?, x.at(2)?.f()?))))
+}
+impl Rules {
+    fn new(v: &Val) -> Res<Rules> {
+        let on = |k: usize, j: usize| v.at(k)?.at(j)?.b();
+        Ok(Rules {
+            safe: [on(0, 0)?, on(0, 1)?, on(0, 2)?],
+            crest: v.at(6)?.i()?,
+            burn: v.at(7)?.opt(|x| x.map(|p| p.i()))?,
+            foes: FoeRules {
+                stone: on(8, 0)?,
+                weaken: on(8, 1)?,
+                frozen: on(8, 2)?,
+                loss: on(8, 3)?,
+                star: on(8, 4)?,
+                hp_link: on(8, 5)?,
+                statue: on(8, 6)?,
+                taunt: on(8, 7)?,
+            },
+            one_crit: on(1, 0)?,
+            by_seat: on(1, 1)?,
+            side: if on(1, 2)? { 0.5 } else { 1.0 },
+            heal_atk: v.at(2)?.b()?,
+            bond: v.at(3)?.map(two)?,
+            main: v.at(4)?.opt(|x| {
+                Ok(Main {
+                    group: x.at(0)?.map(|p| Ok((p.at(0)?.s()?.to_string(), places(p.at(1)?)?)))?.into_iter().collect(),
+                    late: late(x.at(1)?)?,
+                    drop: x.at(2)?.opt(|x| Ok(x.map(two)?.into_iter().collect()))?,
+                    heart: x.at(3)?.opt(|x| Ok((heart(x.at(0)?)?, x.at(1)?.map(|t| t.d())?)))?,
+                    add_seat: x.at(4)?.b()?,
+                    walk: x.at(5)?.opt(walk)?,
+                })
+            })?,
+            aim: AimRules {
+                clip_box: on(5, 0)?,
+                ally_box: on(5, 1)?,
+                far: v.at(5)?.at(2)?.opt(|x| Ok(Far { double: x.at(0)?.f()?, free: x.at(1)?.f()?, into: x.at(3)?.f()?, every: x.at(4)?.d()?, rise: x.at(5)?.f()? }))?,
+                edge: v.at(5)?.at(16)?.f()?,
+                cut_first: on(5, 17)?,
+                search_all: on(5, 18)?,
+                flight: on(5, 19)?,
+                fly_hate: v.at(5)?.at(20)?.opt(|x| x.map(|b| b.b()))?,
+                servants: on(5, 21)?,
+                late_branch: on(5, 3)?,
+                near_once: on(5, 4)?,
+                near_speed: v.at(5)?.at(14)?.f()?,
+                hate: v.at(5)?.at(5)?.opt(|x| Ok((x.at(0)?.f()?, x.at(1)?.f()?)))?,
+                newborn: on(5, 6)?,
+                last_two: on(5, 7)?,
+                heal_reach: v.at(5)?.at(8)?.f()?,
+                sniper: on(5, 9)?,
+                flyer: v.at(5)?.at(10)?.opt(|x| x.map(|b| b.b()))?,
+                add_heal: v.at(5)?.at(12)?.opt(|x| Ok((x.at(0)?.f()?, x.at(1)?.f()?)))?,
+                plant: v.at(5)?.at(13)?.opt(arr)?,
+                aerial: v.at(5)?.at(15)?.opt(|x| {
+                    let four = |v: &Val| v.map(|m| Ok([m.at(0)?.b()?, m.at(1)?.b()?, m.at(2)?.b()?, m.at(3)?.b()?]));
+                    let [fly, sink, ground, high, rise_low] = arr(x.at(2)?)?;
+                    Ok(Air {
+                        search: four(x.at(0)?)?,
+                        act: four(x.at(4)?)?,
+                        flies: x.at(1)?.map(|b| b.b())?,
+                        fly, sink, ground, high, rise_low,
+                        parts: [x.at(3)?.at(0)?.d()?, x.at(3)?.at(1)?.d()?, x.at(3)?.at(2)?.d()?, x.at(3)?.at(3)?.d()?],
+                    })
+                })?,
+                hate_first: v.at(5)?.at(11)?.opt(|x| {
+                    let n = |k: usize| x.at(k)?.f();
+                    Ok(Steps {
+                        speed: n(0)?,
+                        step: n(1)?,
+                        left: n(2)?,
+                        start: n(3)?,
+                        edge: n(4)?,
+                        pause: n(6)?,
+                        line: n(7)?,
+                        walk: x.at(8)?.b()?,
+                        far: x.at(9)?.map(|b| b.b())?,
+                        member: x.at(5)?.map(|m| {
+                            let one = |k: usize| Ok::<_, String>((m.at(k)?.at(0)?.opt(range)?, m.at(k)?.at(1)?.b()?));
+                            Ok([one(0)?, one(1)?, one(2)?])
+                        })?,
+                    })
+                })?,
+            },
+        })
+    }
+}
+pub struct Tab {
+    /// The pattern the card is bound to.
+    pub index: usize,
+    pub pattern: Pattern,
+    pub foes: HashMap<i64, Foe>,
+    pub raiders: HashMap<i64, Raider>,
+    pub adds: HashMap<i64, AddRow>,
+    pub traits: i64,
+    pub element: Element,
+    pub level: Vec<Level>,
+    pub line: i64,
+    pub assault: i64,
+    pub last: i64,
+    pub faith: usize,
+    pub soul: i64,
+    pub breath_ice: i64,
+    pub member_ep: i64,
+    pub frozen: i64,
+    pub crit: i64,
+    pub crit_damage: i64,
+    pub satiety_crit: i64,
+    pub satiety_interval: i64,
+    pub absorb_taken: i64,
+    pub absorb_crit: i64,
+    pub absorb_crit_damage: i64,
+    pub entry_cut: (usize, i64, Dec),
+    pub entry_fire: i64,
+    pub entry_resonance: i64,
+    pub entry_burn: Option<(i64, i64)>,
+    pub orbs: (i64, Dec, Dec),
+    pub barrier: Option<Barrier>,
+    pub heart: Option<Heart>,
+    pub dread: Option<Verdict>,
+    pub sinner: Option<Verdict>,
+    pub fanatic: Option<Verdict>,
+    /// Time, real length and planned length of the motion without adds.
+    pub grace: Option<(Dec, Dec, Dec)>,
+    /// Time, code, per mille, seconds.
+    pub appeal: Option<(Dec, usize, i64, Dec)>,
+    /// Time, per mille per add, seconds.
+    pub stardust: Option<(Dec, i64, Dec)>,
+    /// Time, per mille of HP, more per burning member, crests.
+    pub cure: Option<(Dec, i64, i64, i64)>,
+    /// Per mille, seconds.
+    pub stars: Option<(i64, Dec)>,
+    pub shower: Option<(i64, Dec)>,
+    /// Per cent of max HP per stack, seconds.
+    pub beta: Option<(i64, Dec)>,
+    /// Seconds, per mille of HP, layers.
+    pub hibernation: (Dec, i64, i64),
+    pub statue: Option<Statue>,
+    pub trap: Option<Trap>,
+    /// Assault, then line 3: first pass and loop.
+    pub lists: [[Vec<Row>; 2]; 2],
+    pub picks: Vec<Vec<Row>>,
+    pub hand: Hand,
+    /// Minions on the field at the start, with their places.
+    pub group: Vec<(i64, (f64, f64))>,
+    pub growth: Option<Growth>,
+    pub walk: Option<Walk>,
+    pub late: Late,
+    pub jam: Option<Jam>,
+}
+/// Scenario.jam (jam.py): charm, loss, petrification and paralysis act on the boss and its minions.
+pub struct Jam {
+    /// Skills of the boss that charm or loss can take away.
+    pub skills: Vec<String>,
+    /// Per mille while charmed.
+    pub charm: i64,
+}
+/// Scenario.late_death: what waits for the end of a force chain that is running.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Late {
+    #[default]
+    Off,
+    /// The death of minions.
+    Minions,
+    /// Also the end of line 1. What went beyond is taken off the next line.
+    Carry,
+    /// The same, and what went beyond is lost.
+    Full,
+}
+fn element(v: &Val) -> Res<Element> {
+    v.map(|x| Ok((x.at(0)?.b()?, x.at(1)?.f()?)))?.try_into().map_err(|_| "element table".to_string())
+}
+fn row(v: &Val, raid: &Raid, picks: &mut Vec<Vec<Row>>) -> Res<Row> {
+    let find = |k: usize| {
+        let s = v.at(k)?.s()?;
+        raid.acts.iter().position(|a| a.name == s).ok_or(format!("enemy action {s}"))
+    };
+    let at = |k: usize| v.at(k)?.d();
+    Ok(match v.at(0)?.s()? {
+        "skill" => Row::Skill(find(1)?, at(2)?),
+        "unless_adds" => Row::Unless(find(1)?, at(2)?, v.at(3)?.u()?),
+        "pose" => Row::Pose(at(1)?),
+        "wait" => Row::Wait(at(1)?),
+        "move" => Row::Walk(at(1)?, v.at(2)?.f()?, v.at(3)?.f()?),
+        "charge" => Row::Charge(at(1)?),
+        "assault_skill" => Row::Strike,
+        "summon" => Row::Summon(
+            v.at(1)?.i()?,
+            match v.at(2)?.s()? {
+                "direct" => 0,
+                "skill" => 1,
+                k => return Err(format!("unsupported: summon {k}")),
+            },
+            v.at(3)?.opt(|x| x.i())?,
+            v.at(4)?.b()?,
+            v.at(5)?.opt(|x| x.d())?,
+        ),
+        "pause_normal" => Row::Hush(at(1)?),
+        "resume_normal" => Row::Resume,
+        "nightmare" => Row::Nightmare(v.at(1)?.i()?),
+        "hibernate" => Row::Hibernate(at(1)?),
+        "faith" => Row::Faith,
+        "appeal" => Row::Appeal(v.at(1)?.b()?),
+        "predation" => Row::Predation(at(1)?),
+        "burn" => Row::Burn(at(1)?),
+        "resonate" => Row::Resonate(v.at(1)?.i()?, at(2)?),
+        "pulse" => Row::Pulse(at(1)?),
+        "meteor" => Row::Meteor(v.at(1)?.b()?),
+        "absorb" => Row::Absorb(at(1)?),
+        "pick" => {
+            let list = v.at(1)?.map(|x| row(x, raid, &mut vec![]))?;
+            if list.is_empty() || list.iter().any(|x| matches!(x, Row::Pick(_))) {
+                return Err("unsupported: nested choice of steps".into());
+            }
+            picks.push(list);
+            Row::Pick(picks.len() - 1)
+        }
+        k => return Err(format!("unsupported: step {k}")),
+    })
+}
+fn verdict(v: &Val) -> Res<Verdict> {
+    let x = Verdict {
+        at: v.at(0)?.d()?,
+        charge: v.at(1)?.i()?,
+        targets: v.at(2)?.i()?,
+        value: ints(v.at(3)?)?,
+        seconds: v.at(4)?.map(|t| t.d())?,
+    };
+    if x.value.len() != 6 || x.seconds.len() != 6 {
+        return Err("values by faith".into());
+    }
+    Ok(x)
+}
+impl Tab {
+    fn new(v: &Val, r: &mut Rd) -> Res<Tab> {
+        let p = v.at(1)?;
+        let raid = raid(v.at(2)?, p.at(0)?.s()?)?;
+        let mut picks = vec![];
+        let mut list = |k: usize| v.at(12)?.at(k)?.map(|x| row(x, &raid, &mut picks));
+        let lists = [[list(0)?, list(1)?], [list(2)?, list(3)?]];
+        let n = |k: usize| v.at(8)?.at(k)?.i();
+        let entry = v.at(9)?;
+        let orbs = v.at(10)?;
+        let part = |k: usize| v.at(11)?.at(k);
+        let level = v.at(6)?.map(|x| {
+            Ok(Level { attack: x.at(0)?.i()?, defense: x.at(1)?.i()?, every: x.at(2)?.f()?, every_text: x.at(3)?.d()? })
+        })?;
+        if level.len() != 4 {
+            return Err("stages".into());
+        }
+        let mut code = |v: &Val| -> Res<usize> {
+            let k = v.i()?;
+            if ![52, 54, 56].contains(&k) {
+                return Err(format!("unsupported: damage cut {k}"));
+            }
+            r.code(v)
+        };
+        Ok(Tab {
+            index: v.at(0)?.u()?,
+            foes: v.at(3)?.map(foe)?.into_iter().collect(),
+            raiders: v.at(4)?.map(|x| raider(x.at(1)?))?.into_iter().collect(),
+            adds: v.at(4)?.map(|x| {
+                let a = AddRow {
+                    nums: x.at(2)?.map(|r| {
+                        let n = |k: usize| r.at(k)?.i();
+                        Ok(AddNums { hp: n(0)?, attack: n(1)?, defense: n(2)?, crit: n(3)?, crit_damage: n(4)?, combo: n(5)? })
+                    })?,
+                    ep: six(x.at(3)?)?,
+                    traits: x.at(4)?.i()?,
+                    element: element(x.at(5)?)?,
+                    drop: x.at(6)?.i()?,
+                };
+                Ok((x.at(0)?.i()?, a))
+            })?.into_iter().collect(),
+            traits: v.at(5)?.at(0)?.i()?,
+            element: element(v.at(5)?.at(1)?)?,
+            level,
+            line: v.at(7)?.at(0)?.i()?,
+            assault: v.at(7)?.at(1)?.i()?,
+            last: v.at(7)?.at(2)?.i()?,
+            group: places(v.at(14)?)?,
+            growth: v.at(15)?.opt(|x| Ok(Growth { cmd: x.at(0)?.i()?, resonance: x.at(1)?.b()?, levels: x.at(2)?.u()? }))?,
+            walk: v.at(16)?.opt(walk)?,
+            jam: v.at(18)?.opt(|x| Ok(Jam { skills: x.at(0)?.map(|s| Ok(s.s()?.to_string()))?, charm: x.at(1)?.i()? }))?,
+            late: late(v.at(17)?)?,
+            hand: match v.at(13)?.at(0)?.s()? {
+                "" => Hand::Card,
+                "save" => two(v.at(13)?.at(1)?).map(|(part, full)| Hand::Save(part, full))?,
+                "auto" => Hand::Auto,
+                x => return Err(format!("unsupported: hand {x}")),
+            },
+            faith: n(0)? as usize,
+            soul: n(1)?,
+            breath_ice: n(2)?,
+            member_ep: n(3)?,
+            frozen: n(4)?,
+            crit: n(5)?,
+            crit_damage: n(6)?,
+            satiety_crit: n(7)?,
+            satiety_interval: n(8)?,
+            absorb_taken: n(9)?,
+            absorb_crit: n(10)?,
+            absorb_crit_damage: n(11)?,
+            entry_cut: if entry.at(1)?.i()? == 0 { (0, 0, Dec::ZERO) } else { (code(entry.at(0)?)?, entry.at(1)?.i()?, entry.at(2)?.d()?) },
+            entry_fire: entry.at(3)?.i()?,
+            entry_resonance: entry.at(4)?.i()?,
+            entry_burn: entry.at(5)?.opt(two)?,
+            orbs: (orbs.at(0)?.i()?, orbs.at(1)?.d()?, orbs.at(2)?.d()?),
+            barrier: part(0)?.opt(|x| {
+                Ok(Barrier {
+                    hp: x.at(0)?.i()?,
+                    seconds: x.at(1)?.d()?,
+                    down: x.at(2)?.d()?,
+                    length: x.at(3)?.d()?,
+                    resonance: x.at(4)?.i()?,
+                    max_hp: x.at(5)?.i()?,
+                })
+            })?,
+            heart: part(1)?.opt(heart)?,
+            dread: part(2)?.opt(verdict)?,
+            sinner: part(3)?.opt(verdict)?,
+            fanatic: part(4)?.opt(verdict)?,
+            grace: part(5)?.opt(|x| Ok((x.at(0)?.d()?, x.at(1)?.d()?, x.at(2)?.d()?)))?,
+            appeal: part(6)?.opt(|x| Ok((x.at(0)?.d()?, code(x.at(1)?)?, x.at(2)?.i()?, x.at(3)?.d()?)))?,
+            stardust: part(7)?.opt(|x| Ok((x.at(0)?.d()?, x.at(1)?.i()?, x.at(2)?.d()?)))?,
+            cure: part(8)?.opt(|x| Ok((x.at(0)?.d()?, x.at(1)?.i()?, x.at(2)?.i()?, x.at(3)?.i()?)))?,
+            stars: part(9)?.opt(|x| Ok((x.at(0)?.i()?, x.at(1)?.d()?)))?,
+            shower: part(10)?.opt(|x| Ok((x.at(0)?.i()?, x.at(1)?.d()?)))?,
+            beta: part(11)?.opt(|x| Ok((x.at(0)?.i()?, x.at(1)?.d()?)))?,
+            hibernation: { let x = part(12)?; (x.at(0)?.d()?, x.at(1)?.i()?, x.at(2)?.i()?) },
+            statue: part(13)?.opt(|x| Ok(Statue { power: x.at(0)?.f()?, ratio: x.at(1)?.f()?, every: x.at(2)?.d()?, spread: x.at(3)?.f()? }))?,
+            trap: part(14)?.opt(|x| Ok(Trap { chance: x.at(0)?.i()?, seconds: x.at(1)?.d()?, repair: x.at(2)?.d()?, ready: x.at(3)?.d()? }))?,
+            lists,
+            picks,
+            pattern: pattern(p, Some(raid))?,
+        })
+    }
+}
+
 impl Ctx {
     pub fn new(v: &Val) -> Res<Ctx> {
         if v.at(0)?.i()? != 1 {
@@ -325,35 +1059,13 @@ impl Ctx {
         };
         let patterns = v.at(2)?.map(|x| {
             let name = x.at(0)?.s()?;
-            Ok(Pattern {
-                raid: v.at(13)?.opt(|r| {
-                    let row = r.at(0)?.l()?.iter().find(|p| p.at(0).and_then(|n| n.s()).is_ok_and(|n| n == name));
-                    raid(row.ok_or("enemy script")?.at(1)?, name)
-                })?,
-                name: name.into(),
-                instance: x.at(1)?.i()?,
-                commands: x.at(2)?.map(|c| Ok((c.at(0)?.i()?, ints(c.at(1)?)?)))?,
-                moves: x.at(3)?.map(|m| {
-                    Ok(Move {
-                        speed: m.at(0)?.f()?,
-                        first: m.at(1)?.map(pair)?,
-                        start: m.at(2)?.f()?,
-                        period: m.at(3)?.f()?,
-                        repeat: m.at(4)?.map(pair)?,
-                    })
-                })?,
-                ep: six(x.at(4)?)?,
-                ep_add: six(x.at(5)?)?,
-            })
+            let r = v.at(13)?.opt(|r| {
+                let row = r.at(0)?.l()?.iter().find(|p| p.at(0).and_then(|n| n.s()).is_ok_and(|n| n == name));
+                raid(row.ok_or("enemy script")?.at(1)?, name)
+            })?;
+            pattern(x, r)
         })?;
-        let mut foes = HashMap::new();
-        for x in v.at(3)?.l()? {
-            let attack = if x.at(2)?.none() { [1.0, 1.5, 1.8, 0.0, 1.5] } else { arr(x.at(2)?)? };
-            foes.insert(
-                x.at(0)?.i()?,
-                Foe { body: Body { b: arr(x.at(1)?)?, attack }, speed: x.at(3)?.f()? / 1000.0, attack: x.at(4)?.f()? },
-            );
-        }
+        let foes = v.at(3)?.map(foe)?.into_iter().collect();
         let mut names = Names::default();
         for c in BASE {
             names.code(&[*c], &pol);
@@ -373,25 +1085,9 @@ impl Ctx {
             impact: arr(v.at(10)?)?,
             chain_wait: w.at(0)?.d()?,
             last_wait: w.at(1)?.d()?,
-            raiders: v.at(13)?.opt(|r| {
-                r.at(1)?.map(|x| {
-                    let r = Raider {
-                        length: x.at(1)?.d()?,
-                        interval: x.at(2)?.d()?,
-                        combo: x.at(7)?.i()?,
-                        crit: x.at(3)?.i()?,
-                        crit_damage: x.at(4)?.i()?,
-                        who: match x.at(5)?.s()? {
-                            "near" => Reach::Near,
-                            "far" => Reach::Far,
-                            "random" => Reach::Random,
-                            w => return Err(format!("unsupported: enemy target rule {w}")),
-                        },
-                        hits: x.at(6)?.map(|h| Ok((h.at(0)?.d()?, h.at(1)?.i()?)))?,
-                    };
-                    Ok((x.at(0)?.i()?, r))
-                })
-            })?.unwrap_or_default().into_iter().collect(),
+            raiders: v.at(13)?.opt(|r| r.at(1)?.map(raider))?.unwrap_or_default().into_iter().collect(),
+            loss: v.at(13)?.opt(|r| ints(r.at(2)?)?.try_into().map_err(|_| "enemy losses".to_string()))?.unwrap_or_default(),
+            blessing: v.at(13)?.opt(|r| r.at(3)?.map(two))?.unwrap_or_default(),
         })
     }
 }
@@ -436,6 +1132,10 @@ pub struct SummonSpec {
     pub hits: Option<(Box<str>, Dec, Dec, f64)>,
     /// first fire, step, speed, delay, damage
     pub shot: Option<(Dec, Dec, Dec, Dec, f64)>,
+    /// targetOffset of the clip that threw the seed.
+    pub aim: (f64, f64),
+    /// A second body of the caster (foes.py).
+    pub mirror: bool,
 }
 
 /// mode, dx, width, depth and the anchor flag of a hit box.
@@ -443,7 +1143,7 @@ pub type HitBox = ([f64; 4], bool);
 
 pub enum Do {
     Check(Option<HitBox>),
-    Fire { delay: Dec, time: bool, amount: Dec, missing: Option<(f64, f64, Box<str>)>, count: i64, spacing: f64 },
+    Fire { delay: Dec, time: bool, amount: Dec, missing: Option<(f64, f64, Box<str>)>, count: i64, spacing: f64, fly: Fly },
     Damage { raw: f64, raw_d: Dec, enhance: Vec<(i64, f64)>, drain: i64, split: bool },
     Linked { base: i64, step: i64, code: usize },
     Buff(Buff),
@@ -456,7 +1156,7 @@ pub enum Do {
     Cancel(usize),
     Revive(i64),
     /// Ailment to end, 0 = all.
-    Cleanse,
+    Cleanse(i64),
     Mining,
     Share { base: i64, mult: i64, code: usize },
     Summon(SummonSpec),
@@ -488,8 +1188,23 @@ pub struct Op {
     pub tgt: Tgt,
     pub what: Do,
     pub kids: Vec<Op>,
+    /// skill_plan.late_costs of a projectile with a branch on stacks inside it. None = no such branch.
+    pub late: Option<Vec<(usize, i64)>>,
+    /// Its clip has a value of its own: it reaches those in the air.
+    pub airy: bool,
 }
 
+/// clip_dispatch.flying_clips: thrown, at its target at once, or a box that strikes on its way.
+#[derive(PartialEq)]
+pub enum Fly {
+    Thrown,
+    Still,
+    /// once: the first contact is the only one, else each body once. kids: the children that fly with the box, the first check among them is the box.
+    Sweep {
+        once: bool,
+        kids: Vec<usize>,
+    },
+}
 #[derive(PartialEq)]
 pub struct Branch {
     pub steps: Vec<u8>,
@@ -536,6 +1251,8 @@ pub struct Skill {
     pub roots: Vec<Op>,
     pub costs: Vec<(usize, i64)>,
     pub requires_empty: bool,
+    /// It looks for an enemy and only for enemies (skill_runtime.wants_enemy).
+    pub wants: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -552,6 +1269,8 @@ pub enum Scale {
     One,
     Stack(usize),
     Party { include: bool, limited: bool, cap: i64 },
+    /// AbilityHpLinkedBuff: HP per mille from and to, value there.
+    Hp(f64, f64, f64, f64),
 }
 #[derive(Clone)]
 pub enum Dst {
@@ -817,6 +1536,11 @@ impl Rd<'_> {
                 missing: x.at(3)?.opt(|m| Ok((m.at(0)?.f()?, m.at(1)?.f()?, m.at(2)?.s()?.into())))?,
                 count: x.at(4)?.i()?,
                 spacing: x.at(5)?.f()?,
+                fly: match x.at(6)?.i()? {
+                    0 => Fly::Thrown,
+                    1 => Fly::Still,
+                    k => Fly::Sweep { once: k == 2, kids: x.at(7)?.map(|e| Ok(e.i()? as usize))? },
+                },
             },
             "피해" | "피해(흡수)" | "피해(분산)" => Do::Damage {
                 raw: x.at(0)?.f()?,
@@ -835,7 +1559,7 @@ impl Rd<'_> {
             "충전(마나)" => Do::Mana(x.at(0)?.d()?),
             "해제" => Do::Cancel(self.code(x.at(0)?)?),
             "부활" => Do::Revive(x.at(0)?.i()?),
-            "상태이상해제" => Do::Cleanse,
+            "상태이상해제" => Do::Cleanse(x.at(0)?.i()?),
             "채굴신호" => Do::Mining,
             "문장분배" => Do::Share { base: x.at(0)?.i()?, mult: x.at(1)?.i()?, code: self.code(x.at(2)?)? },
             "소환" => Do::Summon(SummonSpec {
@@ -844,6 +1568,8 @@ impl Rd<'_> {
                 off: pair(x.at(2)?)?,
                 hits: x.at(3)?.opt(|h| Ok((h.at(1)?.s()?.into(), h.at(2)?.d()?, h.at(3)?.d()?, h.at(4)?.f()?)))?,
                 shot: x.at(4)?.opt(|h| Ok((h.at(0)?.d()?, h.at(1)?.d()?, h.at(2)?.d()?, h.at(3)?.d()?, h.at(4)?.f()?)))?,
+                aim: pair(x.at(5)?)?,
+                mirror: x.at(6)?.b()?,
             }),
             _ => return Err(format!("unsupported: operation {kind}")),
         };
@@ -858,8 +1584,22 @@ impl Rd<'_> {
                 g => return Err(format!("unsupported: condition {g}")),
             })
         })?;
+        let (mut gated, mut paid) = (false, vec![]);
+        for kid in v.at(8)?.l()? {
+            for c in kid.at(5)?.l()? {
+                let gate = c.at(0)?.s()?;
+                gated |= gate != "lane";
+                if gate == "BuffSpend" {
+                    paid.push((c.at(1)?.i()?, c.at(2)?.i()?));
+                }
+            }
+        }
+        paid.sort_unstable();
+        paid.dedup();
         Ok(Op {
             kind: kind.into(),
+            airy: v.at(9)?.b()?,
+            late: gated.then(|| paid.into_iter().map(|(k, n)| (self.n.code(&[k], self.pol), n)).collect()),
             tag: self.tag(v.at(1)?, v.at(2)?, v.at(3)?, kind == "일회부여", false)?,
             off: v.at(4)?.d()?,
             cond,
@@ -887,6 +1627,9 @@ impl Rd<'_> {
     fn scale(&mut self, v: &Val) -> Res<Scale> {
         if v.none() {
             return Ok(Scale::One);
+        }
+        if v.at(0)?.s()? == "hp" {
+            return Ok(Scale::Hp(v.at(1)?.f()?, v.at(2)?.f()?, v.at(3)?.f()?, v.at(4)?.f()?));
         }
         Ok(if v.at(0)?.s()? == "stack" {
             Scale::Stack(self.code(v.at(1)?)?)
@@ -1055,14 +1798,23 @@ impl Rd<'_> {
                 tgt: self.tgt(v.at(3)?)?,
                 what: Do::Mining,
                 kids: vec![],
+                late: None,
+                airy: false,
             })
         };
+        let roots = v.at(4)?.map(|o| self.op(o))?;
+        let mut checks = roots.iter().filter(|o| matches!(o.what, Do::Check(_) | Do::Fire { .. })).peekable();
+        let wants = match &search {
+            Some(op) => op.tgt.side == 1,
+            None => checks.peek().is_some() && checks.all(|o| o.tgt.side == 1),
+        };
         Ok(Some(Skill {
+            wants,
             context,
             prep: v.at(1)?.d()?,
             body: v.at(2)?.d()?,
             search,
-            roots: v.at(4)?.map(|o| self.op(o))?,
+            roots,
             costs: v.at(5)?.map(|c| Ok((self.code(c.at(0)?)?, c.at(1)?.i()?)))?,
             requires_empty: v.at(6)?.b()?,
         }))
@@ -1271,8 +2023,10 @@ pub struct Card {
     /// boss_adds: this wave row spawns before the start effects.
     pub early: Option<usize>,
     pub entry_cleanse: bool,
-    /// party_stats.parameters: ATK with weapon, DEF and HP every member enters the battle with.
+    /// party_stats.parameters: ATK with weapon, DEF and HP of every member before the strength.
     pub party: Vec<[i64; 3]>,
+    /// Scenario.tab_strength, per mille.
+    pub strength: i64,
     pub miasma: i64,
     /// Scheduled assault break rewards: time, mana.
     pub break_mana: Vec<(Dec, Dec)>,
@@ -1295,12 +2049,26 @@ pub struct Card {
     pub place: [bool; 2],
     /// Where each member casts from in the pattern fights (fc_place.py), None = no place of its own.
     pub caster: Vec<Option<Caster>>,
+    /// Scenario.db_boss_buffs: stat changes of the bosses and the states they lay on members.
+    pub buffs: bool,
+    /// Damage bonuses against marked enemies (41, slot, mask): member, code, slot, mask.
+    pub filters: Vec<(usize, usize, i64, i64)>,
+    /// Scenario.boss_tab: the whole fight against one boss.
+    pub tab: Option<Box<Tab>>,
+    pub common: Rules,
 }
 /// fc_place.py: metres from the boss face, box at the target instead of the caster (CENTRED), range rule of 20 and 30.
 pub struct Caster {
     pub stand: f64,
     pub centred: bool,
     pub range: [Option<Range>; 2],
+    /// normal_range.json: of a normal and of an enhanced attack.
+    pub strike: [Option<Range>; 2],
+    /// Its skill begins on the most hated enemy.
+    pub hates: bool,
+}
+fn range(r: &Val) -> Res<Range> {
+    Ok(Range { kind: r.at(0)?.i()?, low: r.at(1)?.f()?, high: r.at(2)?.f()?, far: r.at(3)?.f()?, depth: r.at(4)?.f()? })
 }
 /// fc_range.json: type (0 all, 1 melee, 2 range), area_xy low and high, area_max, area_depth.
 pub struct Range {
@@ -1452,6 +2220,9 @@ impl Card {
                     dep(it.a, c);
                 }
             }
+            if let Scale::Hp(..) = it.scale {
+                dep(it.a, 7);
+            }
             for c in &it.cond {
                 match c {
                     Test::HasBuff(c, _) if *c < NSTACK => dep(it.a, *c),
@@ -1499,6 +2270,15 @@ impl Card {
             })
         })?;
         let blue_owner = r.n.owner("initial_blue");
+        let tab = v.at(57)?.opt(|x| Tab::new(x, &mut r))?.map(Box::new);
+        let mut filters = vec![];
+        for it in &items {
+            if let [41, slot, mask] = r.n.keys[it.code][..] {
+                if !filters.contains(&(it.i, it.code, slot, mask)) {
+                    filters.push((it.i, it.code, slot, mask));
+                }
+            }
+        }
         let (codes, flags) = (r.n.codes.clone(), r.n.flags.clone());
         drop(names);
         let f = |k: usize| v.at(10)?.at(k)?.b();
@@ -1619,7 +2399,8 @@ impl Card {
             hold: v.at(41)?.b()?,
             early: v.at(42)?.opt(|x| x.u())?,
             entry_cleanse: v.at(43)?.b()?,
-            party: v.at(44)?.map(|x| Ok([x.at(0)?.i()?, x.at(1)?.i()?, x.at(2)?.i()?]))?,
+            strength: v.at(44)?.at(0)?.i()?,
+            party: v.at(44)?.at(1)?.map(|x| Ok([x.at(0)?.i()?, x.at(1)?.i()?, x.at(2)?.i()?]))?,
             miasma: v.at(45)?.i()?,
             break_mana: v.at(46)?.map(|x| Ok((x.at(0)?.d()?, x.at(1)?.d()?)))?,
             ore: v.at(47)?.b()?,
@@ -1632,19 +2413,19 @@ impl Card {
             place: [v.at(54)?.at(0)?.b()?, v.at(54)?.at(1)?.b()?],
             caster: v.at(55)?.map(|x| {
                 x.opt(|x| {
-                    let range = |k| {
-                        x.at(k)?.opt(|r| {
-                            Ok(Range { kind: r.at(0)?.i()?, low: r.at(1)?.f()?, high: r.at(2)?.f()?, far: r.at(3)?.f()?, depth: r.at(4)?.f()? })
-                        })
-                    };
-                    Ok(Caster { stand: x.at(0)?.f()?, centred: x.at(1)?.b()?, range: [range(2)?, range(3)?] })
+                    Ok(Caster { stand: x.at(0)?.f()?, centred: x.at(1)?.b()?, range: [x.at(2)?.opt(range)?, x.at(3)?.opt(range)?],
+                        strike: [x.at(4)?.opt(range)?, x.at(5)?.opt(range)?], hates: x.at(6)?.b()? })
                 })
             })?,
+            buffs: v.at(56)?.b()?,
+            filters,
+            tab,
+            common: Rules::new(v.at(58)?)?,
             ids,
             prof,
             ctx,
         };
-        if card.gems[1].is_none() || card.gear.len() != n || card.party.len() != n || card.comet.len() != 5 || card.stand.len() != card.field || card.dodge.len() != n || card.caster.len() != n {
+        if card.gems[1].is_none() || card.gear.len() != n || card.party.len() != n || card.comet.len() != 5 || card.stand.len() != card.field || card.dodge.len() != n || card.caster.len() != n || ![0, n].contains(&card.common.bond.len()) {
             return Err("card shape".into());
         }
         Ok(card)

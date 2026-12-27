@@ -13,7 +13,8 @@ from clip_dispatch import Cast,Op
 from functools import lru_cache
 from listeners import Listeners
 from db_contract import normal_delays
-from fc_place import KINDS,Place
+from fc_place import KINDS,Place,ranges
+from skill_plan import late_costs
 
 
 
@@ -57,6 +58,7 @@ class Skills(Place,Listeners):
         self.issues.extend((gem,'crystal hit','미확인','perMille not read from the asset') for gem in self.p.gems().values()
                            if gem in RANK and None in crystal_hits()[gem])
         self.diagnostics = []
+        self.looks_again = {}                               # member -> when its ready skill looks for an enemy again
         self.register(profiles)
         for p in profiles:
             for kind in (20,30):
@@ -108,18 +110,25 @@ class Skills(Place,Listeners):
         self.notify_db('OtherAllyActivateActionSkill',i,event,value=kind)
         if crit:
             self.notify_db('Critical',i,event)
+            self.cursor[i].notify(2)                      # the same event of UnitEventDispatcher as for normal attacks
         held = {k:c.stacks[i,k] for k in STACKS}
         held[170] = c.values[i][170]
         gates = {}
+        late = {c for op in plan.roots for c in late_costs(op)} if 'late_branch' in self.s.aim_rules else ()
         for k,n in plan.costs:
+            if (k,n) in late:
+                continue
             gates[k,n] = self.consume(i,k,n,roster,event+(k,n))
         x = Cast(i,attempt,False,crit,epoch=self.epochs[i],mode=kind,lane=lane,
-                 snapshot=held,spent=gates,dodge=dodge)
+                 snapshot=held,spent=gates,dodge=dodge,roster=tuple(roster) if late else ())
         if plan.search:
-            op = Op(plan.context,(plan.context,),'cast',D(0),(),plan.search,())
-            ids = self.choose_targets(x,op,event)
+            ids = self.search_of(x,plan,event)
+            if kind==30 and not ids and self.pattern and {'aerial','search_all'}&set(self.s.aim_rules):
+                # ChainSkillSequence.PreExecuteSkill: nobody by the condition, so TryGetNearestTarget with the flag of the chain itself.
+                j = self.newest(i)
+                ids = () if j is None else (j,)
         else:
-            ids = self.candidates() if self.pattern else self.live
+            ids = self.reachable(self.candidates(),i,kind) if self.pattern else self.live
             if self.pattern:
                 ids = self.ranked(ids,'HighestHate',i,None,None)
             ids = ids[:1]
@@ -130,6 +139,12 @@ class Skills(Place,Listeners):
             if target is not None:
                 ids = (target,)
         x.targets = self.stamp(ids)
+        if kind==20 and not plan.search and ranges().get(f'{i}/20',(0,)*6)[5]<2:
+            x.started = self.startable(i,20,ids)          # the same question as before a normal attack
+        if self.pattern and self.local is not None:
+            self.chain_until[i] = self.animation_time+plan.prep+plan.body
+        elif self.pattern:
+            self.doing[i] = kind,self.now+plan.prep+plan.body
         self.emit_db(action,i,context=plan.context,held=held,costs=gates,attempt=attempt,lane=lane,
                      targets=x.targets,animation_offset=self.animation_time,**moved)
         self.audit('skill',plan.context,event,i,gates)
@@ -137,6 +152,7 @@ class Skills(Place,Listeners):
             self.cursor[i].reset_combo()
             self.m[i].skills += 1
             self.action_until[i] = self.now+plan.prep+plan.body
+            self.cast_guard(i,'skill',self.action_until[i])
             # Reserve the boundary until finish_skill samples the actual wait.
             self.busy[i] = self.action_until[i]+self.plans[i].wait
         else:
@@ -145,6 +161,20 @@ class Skills(Place,Listeners):
             self.queue_clip(plan.prep+op.offset,self.dispatch_clip,x,op)
         self.queue_clip(plan.prep+plan.body,self.finish_skill,x)
         return True
+
+    def decide_late(self,x,op):
+        """late_branch. SkillEffectFire.Execute makes the projectile at once, before its delay, and Projectile.Binding runs
+        ExecuteMuteTrackCondition on its timelines: the stacks count, and are paid, at this moment."""
+        gates = {c[0] for o in op.children for c in o.condition}-{'lane'}
+        if not gates:
+            return x
+        i = x.actor
+        held = {k:self.channels.stacks[i,k] for k in STACKS}
+        held[170] = self.channels.values[i][170]
+        spent = dict(x.spent)
+        for k,n in late_costs(op):
+            spent[k,n] = self.consume(i,k,n,x.roster,(i,x.mode,x.lane,x.attempt,k,n))
+        return replace(x,snapshot=held,spent=spent)
 
     def branch(self,x,op):
         for gate,k,n,want in op.condition:
@@ -242,6 +272,28 @@ class Skills(Place,Listeners):
         if self.m[i].gauge>=self.gauge[i] and self.local is None and self.eligible(i,20):
             self.at(max(self.now,self.busy[i]),2.5,self.ready_skill,i)
 
+    def search_of(self,x,plan,event=()):
+        return self.choose_targets(x,Op(plan.context,(plan.context,),'cast',D(0),(),plan.search,()),event)
+
+    def nobody(self,i):
+        """The skill of i finds nobody that it can choose, so it does not start (CheckExecuteTargetSkill)."""
+        plan = self.skills[i,20]
+        if self.wants_enemy(i) and not ('search_all' in self.s.aim_rules and plan.search):
+            return 'newborn' in self.s.aim_rules and not self.reachable(self.candidates(),i,20,True)
+        return (bool(plan.search) and ('search_all' if plan.search[1]==1 else 'aerial') in self.s.aim_rules and plan.search[1] in (1,2)
+                and not self.search_of(Cast(i,0,False,False,mode=20),plan))
+
+    def wants_enemy(self,i):
+        search = self.skills[i,20].search
+        checks = [op.target[1] for op in self.skills[i,20].roots if op.kind in ('검사','발사')]
+        return search[1]==1 if search else bool(checks) and set(checks)=={1}
+
+    def look_later(self,i,wait):
+        """One look at a time, however often the gauge asks (check_ready)."""
+        if self.looks_again.get(i,0)<=self.now:
+            self.looks_again[i] = self.now+wait
+            self.at(self.looks_again[i],2.5,self.ready_skill,i)
+
     def ready_skill(self,i):
         if self.m[i].gauge<self.gauge[i] or not self.eligible(i,20) or not self.live:
             return
@@ -257,6 +309,18 @@ class Skills(Place,Listeners):
                 self.at(t,2.5,self.ready_skill,i)
                 return
             self.followers.discard(i)
+        if self.pattern and self.nobody(i):
+            # Nobody that can be chosen: the skill stays ready. Looked at again as often as the target of a walk.
+            self.look_later(i,D('.5'))
+            return
+        if self.pattern and 'hate_first' in self.s.aim_rules and i in self.p.front+self.p.back and self.wants_enemy(i) and not self.skills[i,20].search:
+            if self.looks_again.get(i,0)>self.now:
+                return
+            ids = self.most_hated(i,20)
+            seconds = self.leader_away(i,20,ids[0]) if ids else 0
+            if seconds:
+                self.look_later(i,D(str(round(seconds,3))))
+                return
         self.m[i].gauge = D(0)
         self.launch(i,20)
         self.wake_followers()
@@ -273,12 +337,13 @@ class Skills(Place,Listeners):
         self.at(self.now+delay,2,self.choose_chain)
 
     def poll_chain(self):
-        if (not self.live or self.now<self.cooldown or
+        known = self.known() if self.pattern else self.live         # CharacterGroup.GetManaGemTargetEnemyCount
+        if (not known or self.now<self.cooldown or
                 self.now==self.limit and not self.s.press_at_end):
             return
         idle = self.s.mode=='idle'
         threshold = self.rules[self.p.back_crystal]['auto']['manaMin']
-        front = (len(self.live)>=3 and self.s.wind_auto) if idle else self.front_due and not self.second
+        front = (len(known)>=3 and self.s.wind_auto) if idle else self.front_due and not self.second
         back = self.second or self.s.mode=='tap' or self.out.mana>=threshold
         order = ('back','front') if idle and not self.s.front_first else ('front','back')
         for lane in order:
@@ -362,6 +427,9 @@ class Skills(Place,Listeners):
                     self.schedule_field(i,max(self.now,due-inside))
             tail = max(D(0),end-finish) if self.local is not None else end
             self.tail[i] = self.now+tail
+            if self.pattern and self.local is not None:
+                self.doing[i] = (30,self.tail[i]) if tail else (None,None)
+            self.cast_guard(i,'skill',self.tail[i])
             self.busy[i] = max(self.busy[i],self.tail[i])
             self.emit_db('chain_flow',i,flow_end=end,finish=finish,remaining=tail)
         if gem in RANK:
@@ -403,7 +471,7 @@ class Skills(Place,Listeners):
 
     def wind_append(self,key,qualified,atk):
         # 103 / 01ManaGemEffect, ManaGemAppendDamageSkillClip 7502951618361469067.
-        for j in self.live:
+        for j in self.hittable(self.live) if self.pattern else self.live:
             e = self.enemies[j]
             if e.flags&1:
                 continue
@@ -423,7 +491,7 @@ class Skills(Place,Listeners):
         permille = crystal_hits()[gem][n]
         # An unread clip keeps the full coefficient of the earlier model and is listed in issues.
         coefficient = 1 if permille is None else permille/1000
-        for j in self.live:
+        for j in self.hittable(self.live) if self.pattern else self.live:
             e = self.enemies[j]
             if e.flags&1:
                 continue
@@ -436,7 +504,7 @@ class Skills(Place,Listeners):
     def crystal_buff(self,gem,bonus,key,count):
         rate = int((number(bonus['basePercent'])+number(bonus['perMemberPoints'])*count)*10)
         code = 51 if gem=='허공' else 21
-        targets = tuple(j for j in self.live if self.enemies[j].debuff(
+        targets = tuple(j for j in (self.hittable(self.live) if self.pattern else self.live) if self.enemies[j].debuff(
             code,rate,number(bonus['seconds']),self.now,gem,gem,key)=='applied')
         self.emit_db('crystal_buff',gem,applied_targets=targets,code=code,value=rate)
 

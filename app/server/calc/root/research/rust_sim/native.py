@@ -30,7 +30,7 @@ RULES = ('action_plan', 'asset_times', 'boss_scenario', 'buff_policy', 'characte
          'crystal', 'db_clips', 'db_contract', 'db_coverage', 'db_engine', 'db_geometry', 'db_roster', 'draws', 'effect_ir',
          'gear_runtime', 'inputs', 'ledger', 'listeners', 'observed_rewards', 'ordinary', 'party_sim', 'party_stats', 'procs', 'profiles',
          'skill_plan', 'skill_runtime', 'sources', 'sp46', 'spatial', 'status_effects', 'subscriptions', 'summons', 'waves', 'boss_buffs',
-         'incoming', 'follow', 'fc_place')
+         'incoming', 'follow', 'fc_place', 'boss_tab', 'tab_walk', 'late_death', 'jam', 'bond', 'wear', 'main_rules', 'burn', 'foes')
 # The native side: everything here decides a result, so a change after the acceptance is refused.
 NATIVE = ('native.py', 'native_export.py', 'engine_backend.py', 'baseline.json')
 
@@ -39,7 +39,7 @@ NATIVE = ('native.py', 'native_export.py', 'engine_backend.py', 'baseline.json')
 # Inputs the export carries, all varied by compare.py. Any other field may only hold a value the comparison ran with.
 CARRIED = frozenset('''
 weak miasma db_assist_bonus db_break_mana db_entry_cleanse db_update_hz seconds mode enemy defense speed auto_period auto_phase start_mana time_gain charge_tick tick cooldown finish_cutin first_tick
-damage_ratio natural db_rank db_building db_armor db_pre_battle db_pre_battle_shift db_orb_delay db_boss_buffs db_incoming db_standing db_heal_follow db_end_window db_fc_place db_ore front_per_back block_rule front_hits damage_weapons equipment synthetic_ep absences fallen unable
+damage_ratio natural db_rank db_building db_armor db_pre_battle db_pre_battle_shift db_orb_delay db_boss_buffs boss_tab tab_strength tab_hand tab_walk late_death kill_mana jam gear2 main_group main_heart add_seat boss_level cast_safe armour hit_rules bond heal_atk aim_rules crest_stats burn_hurt foe_rules db_incoming db_standing db_heal_follow db_end_window db_fc_place db_ore front_per_back block_rule front_hits damage_weapons equipment synthetic_ep absences fallen unable
 positioning initial_crests damage_roll procs fc_charge press_at_end new_stage_on_tick wind_auto front_first assist_skills
 review43 review43c enemy_drops drop_delay summons replacements kills assault_start break_time enemy_names time_stop adds_move
 db_humena_dodge db_nina_dodge db_vespera_shock db_vespera_crit db_vespera_staff
@@ -97,10 +97,11 @@ def accepted(dll=DLL):
                        f'다시 대조해 승인하세요. {python}')
     if x := changed(known['native'], parts(dll)):
         raise Unported(f'승인한 뒤에 Rust 쪽 파일이 바뀌었어요({x}). 승인한 파일로 되돌리거나 다시 대조해 승인하세요. {python}')
+    return known.get('scope', 'all')
 
 
 class Job(C.Structure):
-    _fields_ = [('card', C.c_void_p), ('seed', C.c_int64), ('pattern', C.c_int32), ('hold', C.c_int32)]
+    _fields_ = [('card', C.c_void_p), ('seed', C.c_int64), ('pattern', C.c_int32), ('hold', C.c_int32), ('strength', C.c_int32)]
 
 
 class Handle:
@@ -115,7 +116,8 @@ class Handle:
 
 class Fight:
     """What the callers read from one battle. Integers and float bits as the simulator produced them."""
-    __slots__ = ('boss', 'total', 'boss_at_length', 'total_at_length', 'overlap', 'ids', 'field', 'minutes', 'received', 'points', 'coeff', 'presses')
+    __slots__ = ('boss', 'total', 'boss_at_length', 'total_at_length', 'overlap', 'ids', 'field', 'minutes', 'received', 'points', 'coeff', 'presses',
+                 'tab')
 
     def rates(self, i):
         k, n = self.ids.index(i), len(self.ids)
@@ -128,13 +130,32 @@ class Fight:
         return {i: (float(r), float(h)) for i, (r, h) in rows if r or h}
 
 
+def tab_result(card, w, f, k):
+    """Result.tab of the boss tab from the words at k (sim.TabResult), and the next index."""
+    pattern, need, last = card.tab
+    time = lambda x: None if x != x else x
+    won, entry, broken, failed, lost = map(time, f[k:k+5])
+    stage, dealt, n = w[k+5:k+8]
+    k += 8
+    barriers = tuple((f[k+2*j], time(f[k+2*j+1])) for j in range(n))
+    k += 2*n
+    n = w[k]
+    fallen = tuple((w[k+3*j+1], f[k+3*j+2], w[k+3*j+3]) for j in range(n))
+    k += 3*n+1
+    n = w[k]
+    down = tuple(w[k+1:k+1+n])
+    progress = round(min(1, dealt/need) if broken is None else 2 if won is not None else 1+min(1, (dealt-need)/last), 4)
+    return dict(boss=pattern, won=won, entry=entry, broken=broken, failed=failed, barriers=barriers, lost=lost, stage=stage, fallen=fallen,
+                down=down, progress=progress), k+1+n
+
+
 class Native:
     def __init__(self, dll=DLL, cards=4096, unchecked=False):
         if not Path(dll).exists():
             raise Unported(f'Rust 계산 파일이 없어요({dll}). rust_sim 폴더에서 `sh build.sh`로 만들거나, '
                            '파이썬으로 돌리려면 환경변수 ABYSS_NATIVE를 지우세요.')
-        if not unchecked:
-            accepted(dll)
+        # Until the main patterns are compared, too, reference.json covers the boss tab only.
+        self.scope = 'all' if unchecked else accepted(dll)
         if ex is None:
             raise Unported(f'지금 시뮬레이터가 너무 옛 판이라 Rust에 연결할 수 없어요({OLD}). ABYSS_PARTY_SIM을 대조한 고정 사본으로 바꾸세요.')
         self.baseline = json.loads(BASELINE.read_text(encoding='utf-8'))
@@ -184,9 +205,11 @@ class Native:
                 if token(getattr(x, field)) not in known:
                     raise Unported(f'input {field} changed')
 
-    def card(self, p, s, opt=combat.Options(), patterned=True, cfg=Assumptions()):
-        """Prepared party on one scenario. Reference validation errors propagate unchanged."""
-        key = (p, s, opt, patterned, cfg)
+    def card(self, p, s, opt=combat.Options(), patterned=True, cfg=Assumptions(), pattern=None):
+        """Prepared party on one scenario. Reference validation errors propagate unchanged.
+        A card of the boss tab (s.boss_tab) belongs to the boss `pattern`."""
+        pattern = pattern if getattr(s, 'boss_tab', None) else None
+        key = (p, s, opt, patterned, cfg, pattern)
         try:
             h = self.cards.get(key)
         except TypeError:
@@ -195,13 +218,21 @@ class Native:
             self.cards.move_to_end(key)
             return h
         self.guard(s, opt)
+        if self.scope == 'main' and s.boss_tab:
+            raise Unported('이 Rust 빌드는 메인 카드만 승인됐어요(보스 탭 대조가 끝나지 않음). 보스 탭은 파이썬으로 계산하세요')
+        if self.scope == 'boss' and not s.boss_tab:
+            raise Unported('아직 보스 탭만 대조를 마쳤어요. 메인 카드는 승인 뒤에 쓸 수 있어요')
         try:
-            b = ex.blob(ex.card_blob(p, s, opt, patterned, cfg))
+            b = ex.blob(ex.card_blob(p, s, opt, patterned, cfg, pattern))
             members = [self.profile(a) for a in bind(p, s.profile_ref)[0]]
         except ex.Refused as e:
             raise Unported(str(e)) from None
         pointers = (C.c_void_p*len(members))(*(m.p for m in members))
         h = self.handle(2, self.dll.abyss_card(self.ctx.p, pointers, len(members), b, len(b)))
+        h.tab = None
+        if pattern:
+            h.tab = pattern, *ex.tab_goal(pattern, s.boss_level)
+            s = ex.boss_tab.tab_inputs(s, pattern)[0]
         h.shape = p.ids, len(p.front)+len(p.back), float(ex.end_window(s, patterned)[1])/60, s.adds_move == 'hold'
         if key is not None:
             self.cards[key] = h
@@ -211,12 +242,16 @@ class Native:
 
     def jobs(self, rows):
         a = (Job*len(rows))()
-        for x, (card, pattern, seed) in zip(a, rows):
+        for x, (card, pattern, seed, *own) in zip(a, rows):
+            if own and not (type(own[0]) is int and 0 < own[0] < 2**31 and card.tab):
+                raise ValueError(f'strength {own[0]!r} for this card')
+            x.strength = own[0] if own else 0
             x.card, x.seed, x.pattern, x.hold = card.p, seed, -1 if pattern is None else PATTERNS.index(pattern), card.shape[3]
         return a
 
     def run(self, rows, threads=1):
-        """rows: (card, pattern name or None, integer seed). One Fight or error text per row, in order."""
+        """rows: (card, pattern name or None, integer seed[, strength]). The strength (per mille, boss tab only) replaces the
+        Scenario.tab_strength of the card for this fight: no new card is needed. One Fight or error text per row, in order."""
         if not rows:
             return []
         n = C.c_size_t()
@@ -229,7 +264,7 @@ class Native:
             self.dll.abyss_free(3, p, n.value)
         w, f = array('q', raw), array('d', raw)
         out, k = [], 0
-        for card, _, _ in rows:
+        for card, *_ in rows:
             if w[k]:
                 size = w[k+1]
                 out.append(raw[8*k+16:8*k+16+size].decode('utf-8', 'replace'))
@@ -251,14 +286,16 @@ class Native:
                 size = w[k+1]
                 presses.append((w[k], tuple(w[k+2:k+2+size])))
                 k += 2+size
-            r.presses = tuple(presses)
+            r.presses, r.tab = tuple(presses), None
+            if card.tab:
+                r.tab, k = tab_result(card, w, f, k)
             out.append(r)
         return out
 
-    def trace(self, card, pattern, seed):
+    def trace(self, card, pattern, seed, *own):
         """(event lines, note lines) of one fight. For comparison only."""
         n = C.c_size_t()
-        p = self.dll.abyss_trace(self.jobs([(card, pattern, seed)]), C.byref(n))
+        p = self.dll.abyss_trace(self.jobs([(card, pattern, seed, *own)]), C.byref(n))
         if not p:
             raise Unported(self.error())
         try:

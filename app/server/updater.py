@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from tempfile import TemporaryFile
 import threading
 import time
 from urllib.parse import urlsplit
@@ -156,10 +157,10 @@ def unpack(z,prefix,stage,closing):
 def starts(folder,closing):
     """The new version runs on this PC. The launcher knows only one version, so this is asked before it is named."""
     flags = getattr(subprocess,"CREATE_NO_WINDOW",0)
-    proc = subprocess.Popen([str(folder/SERVER),"--check"],cwd=folder,env=dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT="1"),
-                            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,creationflags=flags)
-    end = time.monotonic()+STARTS
-    with proc.stderr as said:
+    with TemporaryFile(dir=folder) as said:
+        proc = subprocess.Popen([str(folder/SERVER),"--check"],cwd=folder,env=dict(os.environ,PYINSTALLER_RESET_ENVIRONMENT="1"),
+                                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=said,creationflags=flags)
+        end = time.monotonic()+STARTS
         while proc.poll() is None and time.monotonic()<end and not closing.is_set():
             time.sleep(.1)
         if proc.poll() is None:
@@ -167,6 +168,7 @@ def starts(folder,closing):
             proc.wait(10)
             raise InterruptedError("the new version was still starting")
         if proc.returncode:
+            said.seek(max(0,said.seek(0,os.SEEK_END)-2000))
             line = said.read(2000).decode("utf-8","replace").strip()[-200:]     # note.py: the kind of error and its place
             raise RuntimeError(f"the new version does not start: {proc.returncode} {line}")
 
@@ -225,8 +227,21 @@ def update(root,release,closing):
 
 
 # ---------------------------------------------------------------- what the window shows
+def can_install(root):
+    probe = root/f"{PART}{os.getpid()}-{secrets.token_hex(4)}.tmp"
+    try:
+        with probe.open("xb"):
+            pass
+        probe.unlink()
+        with part(root):
+            pass
+    except OSError:
+        return False
+    return True
+
+
 class Updates:
-    """phase: None (nothing to show), offer, loading, failed, ready."""
+    """phase: None (nothing to show), offer, manual, loading, failed, ready."""
     def __init__(self,root,config,on_change,on_ready,cap=None):
         self.root,self.config,self.on_change,self.on_ready = root,config,on_change,on_ready
         self.release = self.phase = self.thread = None
@@ -242,7 +257,7 @@ class Updates:
         except Exception as exc:        # mostly no network: nothing to tell anybody
             logging.info("release check: %s",exc.__class__.__name__)
         if self.release:
-            self._set("offer")
+            self._set("offer" if can_install(self.root) else "manual")
 
     def pretend(self,fake):
         """For tests of the page. fake: {version, fails, seconds}. Nothing is read or written."""
@@ -276,8 +291,11 @@ class Updates:
         except Exception:
             logging.exception("update")
             return self._set("failed")
+        if self.closing.is_set():
+            return
         self._set("ready")
-        self.on_ready()
+        if not self.closing.is_set():
+            self.on_ready()
 
     def close(self):
         """A closed program stops a running update. It is offered again at the next start."""

@@ -48,21 +48,26 @@ pub struct Job {
     seed: i64,
     pattern: i32,
     hold: i32,
+    /// Per mille in place of the card's own strength. 0: the card's.
+    strength: i32,
 }
 struct Work {
     card: Arc<Card>,
     seed: i64,
     pattern: Option<usize>,
     hold: bool,
+    strength: i64,
 }
 impl Work {
     fn run(&self, trace: bool) -> Res<Outcome> {
-        guard(|| Ok(Sim::new(&self.card, self.pattern, self.hold, self.seed, trace).run()))
+        guard(|| Ok(Sim::new(&self.card, self.pattern, self.hold, self.seed, trace, self.strength).run()))
     }
 }
 
 /// Eight-byte words, little-endian. Error: 1, byte length, padded UTF-8. Fight: 0, boss, total, both without the end window, overlap, n,
 /// received[n*n], points[n], coefficients[n], press count, then (participants, size, ids...) per press.
+/// A card of the boss tab adds: won, entry, broken, failed, lost (NaN = never), stage, dealt, barriers (count, then start and seconds),
+/// fallen (count, then id, time, phase), down (count, ids).
 fn pack(r: Res<Outcome>, out: &mut Vec<u8>) {
     let mut w = |v: i64| out.extend_from_slice(&v.to_le_bytes());
     match r {
@@ -75,6 +80,16 @@ fn pack(r: Res<Outcome>, out: &mut Vec<u8>) {
                 w(*count);
                 w(ids.len() as i64);
                 ids.iter().for_each(|v| w(*v));
+            }
+            if let Some(t) = &r.tab {
+                let none = |x: Option<f64>| x.unwrap_or(f64::NAN).to_bits() as i64;
+                [t.won, t.entry, t.broken, t.failed, t.lost].into_iter().for_each(|x| w(none(x)));
+                [t.stage, t.dealt, t.barriers.len() as i64].into_iter().for_each(&mut w);
+                t.barriers.iter().for_each(|b| [none(Some(b.0)), none(b.1)].into_iter().for_each(&mut w));
+                w(t.fallen.len() as i64);
+                t.fallen.iter().for_each(|x| [x.0, none(Some(x.1)), x.2].into_iter().for_each(&mut w));
+                w(t.down.len() as i64);
+                t.down.iter().for_each(|v| w(*v));
             }
         }
         Err(e) => {
@@ -146,7 +161,7 @@ unsafe fn work(jobs: *const Job, n: usize) -> Res<Vec<Work>> {
         .iter()
         .map(|j| {
             let card = j.card.as_ref().ok_or("null card")?.clone();
-            Ok(Work { card, seed: j.seed, pattern: usize::try_from(j.pattern).ok(), hold: j.hold != 0 })
+            Ok(Work { card, seed: j.seed, pattern: usize::try_from(j.pattern).ok(), hold: j.hold != 0, strength: j.strength as i64 })
         })
         .collect()
 }

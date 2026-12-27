@@ -2,7 +2,7 @@
 //! Only the numeric value is kept. Trailing zeros of the Python representation carry no meaning here.
 use std::cmp::Ordering;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Dec {
     pub c: i128,
     pub e: i32,
