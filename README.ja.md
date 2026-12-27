@@ -57,4 +57,5 @@ Windows PCで無料で使えます。画面の言語は日本語と韓国語か�
 このアプリは非公式のファンツールで、ゲームの運営会社とは関係ありません。
 キャラクター画像などのゲーム素材に関する権利は原著作者に帰属します。©2026 EXNOA LLC/©2026 Studio KUMASAN Inc.
 運営会社や権利者から要請があった場合、公開を中止します。
+その際のご連絡は[Issues](https://github.com/Caelus-git/dotabyss-combo-builder/issues)よりお願いいたします。
 コードと制作者が書いた文章にはMITライセンスが適用されます。適用範囲は[LICENSE_NOTICE.md](LICENSE_NOTICE.md)をご覧ください。

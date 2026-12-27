@@ -68,4 +68,5 @@ Windows PC에서 무료로 쓸 수 있고, 화면은 한국어와 일본어 중�
 이 프로그램은 비공식 팬 도구이고, 게임 운영사와는 관계가 없어요.
 캐릭터 이미지 등 게임 자료에 대한 권리는 원저작자에게 있어요. ©2026 EXNOA LLC/©2026 Studio KUMASAN Inc.
 운영사나 권리자가 요청하면 배포를 중단해요.
+요청은 [Issues](https://github.com/Caelus-git/dotabyss-combo-builder/issues)에 남겨 주세요.
 코드와 제작자가 직접 작성한 글에는 MIT 라이선스가 적용돼요. 적용 범위는 [LICENSE_NOTICE.md](LICENSE_NOTICE.md)를 참고해 주세요.
